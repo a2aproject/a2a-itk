@@ -884,6 +884,136 @@ class TestMultiTurn:
         assert not traverse('multi_turn', versions=NEWER)
 
 
+class TestLiveMessage:
+    """A call made at A2A 1.1 opens a live exchange and sends two more
+    messages on it; the agent it calls answers each while it carries out the
+    instruction, and holds its task until the caller cancels it.
+
+    The mock agent calls over JSON-RPC only, so the request that names
+    another task, which the harness asks for on gRPC, is not run here.
+    """
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_traversal_among_newer_agents_passes(self, streaming):
+        assert traverse('live_message', streaming=streaming, versions=NEWER)
+
+    def test_every_call_at_1_1_is_one_exchange_of_three_requests(self):
+        sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        assert traverse('live_message', versions=MIXED, sent=sent)
+        for agent in ('current', 'python_v11'):
+            requests = sent[agent]['SendLiveMessage']
+            [opening] = [r for r in requests if 'taskId' not in r['sendMessage']['message']]
+            later = [r for r in requests if 'taskId' in r['sendMessage']['message']]
+            assert len(later) == 2
+            # The later requests name the task the exchange opened.
+            assert len({r['sendMessage']['message']['taskId'] for r in later}) == 1
+            assert sent[agent]['CancelTask']
+        # Every call to or from the older agent is a plain send.
+        assert 'SendLiveMessage' not in sent['ts_v10']
+
+    def test_an_answer_may_arrive_after_the_reply(self, monkeypatch):
+        """The called agent answers a message whenever it gets it. Here every
+        answer comes after the reply, and the caller still has both."""
+        echo = MockAgent._echo
+
+        async def late(self, record):
+            await self._until(record, lambda: record.task.status.message.parts and (
+                record.task.status.message.parts[0].text.endswith(TASK_FINISHED)
+            ))
+            await echo(self, record)
+
+        monkeypatch.setattr(MockAgent, '_echo', late)
+        assert traverse('live_message', versions=NEWER)
+
+    def test_canceling_the_task_stops_the_answers(self):
+        """A task canceled while its agent still carries out the instruction
+        leaves nothing behind that would answer its later messages."""
+
+        async def scenario(cluster: _Cluster) -> None:
+            caller, called = cluster.agents['current'], cluster.agents['ts_v10']
+            # The called agent holds its task, so the caller's call never ends.
+            held = calling(called, saying('x', hold_task=True))
+            params = carrying(held)
+            params['configuration'] = {'returnImmediately': True}
+            task = await call(cluster, 'current', 'SendMessage', params)
+            await asyncio.sleep(1)
+            echoes = {t for t in asyncio.all_tasks() if t.get_coro().__name__ == '_echo'}
+            assert echoes
+            caller.cancel_task(pb.CancelTaskRequest(id=task['task']['id']))
+            await asyncio.sleep(1)
+            assert [t.get_coro().__name__ for t in echoes if not t.done()] == ['_echo']
+            # What is left answers for the called agent's own held task.
+            [record] = called._tasks.values()
+            called.cancel_task(pb.CancelTaskRequest(id=record.task.id))
+            await asyncio.sleep(1)
+            assert all(t.done() for t in echoes)
+
+        in_a_cluster(scenario, dict.fromkeys(SDKS, ('1.0', '1.1')))
+
+    def test_a_refusal_does_not_stand_in_for_an_answer(self):
+        """A `StreamError` on the downlink is reported, and the caller still
+        reads on until every answer has arrived."""
+        downlink = [
+            {'task': {'id': 't1', 'status': {'state': 'TASK_STATE_SUBMITTED'}}},
+            {'error': {'taskId': 't1', 'code': 'INVALID_ARGUMENT'}},
+            {'statusUpdate': {'status': {'message': {'parts': [{'text': 'reply\ntask-finished'}]}}}},
+            {'error': {'taskId': 't1', 'code': 'NOT_FOUND'}},
+            {'statusUpdate': {'status': {'message': {'parts': [{'text': 'live-echo:1'}]}}}},
+            {'statusUpdate': {'status': {'message': {'parts': [{'text': 'live-echo:2'}]}}}},
+        ]
+        agent = MockAgent(base_url='http://127.0.0.1:8001', versions=('1.1',))
+        sent: list[str] = []
+
+        async def stream(url, version, method, params):
+            for event in downlink:
+                yield event
+
+        async def rpc(url, version, method, params):
+            sent.append(method)
+            return {}
+
+        agent._rpc_stream, agent._rpc = stream, rpc
+        said = run_virtual(agent._live_exchange('http://x', '1.1', {}, follow_ups=2))
+        assert said == [
+            'reply', 'stream-error:INVALID_ARGUMENT', 'stream-error:NOT_FOUND',
+            'live-echo:1', 'live-echo:2',
+        ]
+        assert sent == ['SendLiveMessage', 'SendLiveMessage', 'CancelTask']
+
+    def test_a_callee_that_does_not_answer_is_caught(self, monkeypatch, caplog):
+        """The caller reads the downlink until the answers arrive. Without
+        them it waits on a task that is held open, and the scenario deadline
+        fails the traversal."""
+
+        async def silent(self, record):
+            while True:
+                await self._next_request(record)
+
+        monkeypatch.setattr(MockAgent, '_echo', silent)
+        caplog.set_level(logging.INFO, logger='testlib')
+        assert not traverse('live_message', versions=NEWER)
+        assert 'did not finish within' in caplog.text
+
+    def test_a_caller_that_does_not_report_the_answers_is_caught(self, caplog):
+        def silent(agents: dict[str, MockAgent]) -> None:
+            agent = agents['python_v10']
+            exchange = agent._live_exchange
+
+            async def without_the_answers(*args, exchange=exchange, **kwargs):
+                said = await exchange(*args, **kwargs)
+                return [t for t in said if not t.startswith('live-echo:')]
+
+            agent._live_exchange = without_the_answers
+
+        caplog.set_level(logging.ERROR, logger='testlib')
+        assert not traverse('live_message', versions=NEWER, customize=silent)
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        # That agent makes two calls at 1.1, and both of its answers to each
+        # are missing.
+        assert failure.count("'live-echo:1'") == 2
+        assert failure.count("'live-echo:2'") == 2
+
+
 class TestATraversalThatDidNotWorkFails:
     """Each agent here breaks one thing. The harness has to notice."""
 
@@ -1168,9 +1298,20 @@ class TestAnInstruction:
 
     @pytest.mark.parametrize(('build', 'why'), [
         (lambda agents: instruction_pb2.Instruction(), 'names no step'),
+        # A live exchange is A2A 1.1, and that agent speaks only 1.0.
         (
             lambda agents: calling(agents['ts_v10'], saying('x'), live_message={}),
-            'does not implement live_message',
+            'SendLiveMessage is not in A2A 1.0',
+        ),
+        (
+            lambda agents: calling(
+                agents['ts_v10'], saying('x'), live_message={'foreign_task_request': True}
+            ),
+            'sends no request for another task',
+        ),
+        (
+            lambda agents: calling(agents['ts_v10'], saying('x'), multi_turn={}),
+            'answering a task that asks for input needs a streaming call',
         ),
         (
             lambda agents: instruction_pb2.Instruction(

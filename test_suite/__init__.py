@@ -15,7 +15,7 @@ _RESUBSCRIBE = ('resubscribe', 'resubscribe_from_generation')
 
 #: Behaviors that only a call made at A2A 1.1 or later can carry out. On an
 #: older call they are `send_message`.
-_SINCE_1_1 = ('user_artifacts', 'long_poll', 'multi_turn')
+_SINCE_1_1 = ('user_artifacts', 'long_poll', 'multi_turn', 'live_message')
 
 #: What the called agent says when it has received a client-written artifact.
 _ARTIFACT_RECEIVED_TOKEN = 'artifact-received'  # noqa: S105
@@ -33,6 +33,15 @@ _LONG_POLL_HOLD_MS = 200
 #: What a calling agent says when the called agent refused an answer that
 #: named an outdated generation.
 _GENERATION_MISMATCH_TOKEN = 'generation-mismatch:ok'  # noqa: S105
+
+#: How many messages a calling agent sends on a live exchange after the one
+#: that opens it. The called agent answers the n-th with `live-echo:<n>`.
+_LIVE_FOLLOW_UPS = 2
+_LIVE_ECHO_TOKEN = 'live-echo'  # noqa: S105
+
+#: What a calling agent says for a request on a live exchange that the
+#: called agent refused, followed by the code of the `StreamError`.
+_STREAM_ERROR_TOKEN = 'stream-error:'  # noqa: S105
 
 
 def _own_response(instruction: instruction_pb2.Instruction) -> instruction_pb2.ReturnResponse:
@@ -275,9 +284,9 @@ def _traversal_to_instruction(  # noqa: PLR0913
         elif behavior == 'send_message' or (
             behavior in _SINCE_1_1 and not since_1_1(version)
         ):
-            # Client-written artifacts, long polls and answers that name a
-            # generation are A2A 1.1. A call made at an older version sends
-            # the message alone.
+            # Client-written artifacts, long polls, answers that name a
+            # generation and live exchanges are A2A 1.1. A call made at an
+            # older version sends the message alone.
             call_step.call_agent.send_message.CopyFrom(
                 instruction_pb2.SendMessageBehavior()
             )
@@ -302,6 +311,19 @@ def _traversal_to_instruction(  # noqa: PLR0913
             call_step.call_agent.streaming = True
             _own_response(call_step.call_agent.instruction).await_input = True
             behavior_tokens.append(_GENERATION_MISMATCH_TOKEN)
+        elif behavior == 'live_message':
+            # The called agent holds its task, so the exchange stays open
+            # until the calling agent has every answer, and then cancels it.
+            call_step.call_agent.live_message.follow_ups = _LIVE_FOLLOW_UPS
+            _own_response(call_step.call_agent.instruction).hold_task = True
+            behavior_tokens += [
+                f'{_LIVE_ECHO_TOKEN}:{n}' for n in range(1, _LIVE_FOLLOW_UPS + 1)
+            ]
+            if transport == 'grpc':
+                # Over HTTP a request that names another task cannot be told
+                # from one that opens a new exchange, so only gRPC asks it.
+                call_step.call_agent.live_message.foreign_task_request = True
+                behavior_tokens.append(_STREAM_ERROR_TOKEN)
         elif behavior in _RESUBSCRIBE:
             call_step.call_agent.resubscribe.CopyFrom(
                 instruction_pb2.ResubscribeBehavior()
@@ -348,7 +370,12 @@ def create_test_suite(  # noqa: PLR0913
     to say ``long-poll:<generation>``. With ``multi_turn`` it streams until
     the called agent asks for input, which it does first, answers once at an
     outdated generation and then at the right one, and is expected to say
-    ``generation-mismatch:ok``. With any of these, a call made at an older
+    ``generation-mismatch:ok``. With ``live_message`` it opens a live
+    exchange, sends two more messages on it and is expected to say the
+    called agent's ``live-echo:1`` and ``live-echo:2``; over gRPC it also
+    sends a request that names another task, and is expected to say
+    ``stream-error:<code>``. The called agent holds its task until the
+    calling agent cancels it. With any of these, a call made at an older
     version is a plain send.
 
     Args:
@@ -362,7 +389,7 @@ def create_test_suite(  # noqa: PLR0913
         behavior: What each hop asks the next agent to do: ``send_message``,
             ``push_notification``, ``resubscribe``,
             ``resubscribe_from_generation``, ``user_artifacts``,
-            ``long_poll`` or ``multi_turn``.
+            ``long_poll``, ``multi_turn`` or ``live_message``.
         notification_server_url: Where push notifications are POSTed.
         hop_protocol_version: The A2A version every call is made at, for the
             agents that speak A2A 1.1. ``None`` leaves each call to the
