@@ -59,7 +59,7 @@ from test_suite.acts.schema import (
 )
 
 
-from tests.acts_fake_agent import run_virtual
+from tests.acts_fake_agent import SERVED_CASES, run_virtual
 
 
 CORPUS = (
@@ -1051,6 +1051,27 @@ class TestPreconditions:
         result = self.versioned('1.1', binding=TransportBinding.GRPC)
         assert result.skip_reason == (
             'agent card lists no grpc interface for A2A 1.1; it lists 0.3'
+        )
+
+    @pytest.mark.parametrize(('listed', 'version', 'served'), SERVED_CASES)
+    def test_the_rule_is_the_one_that_picks_the_interface(self, listed, version, served):
+        """Same cases as `TestOneRuleForServedVersions` in
+        tests/test_acts_deviations.py, so the three uses cannot drift apart."""
+        card = {'supportedInterfaces': [
+            {'protocolBinding': 'JSONRPC', 'url': f'http://sut/{i}',
+             **({'protocolVersion': v} if v is not None else {})}
+            for i, v in enumerate(listed)
+        ]}
+        runner = runner_for(FakeDispatcher(ok()), agent_card=card)
+        test = a_test(get_task(), preconditions={'protocol_versions': [version]})
+        assert (run(runner, test).result is Outcome.PASS) is served
+
+    def test_a_card_whose_interface_names_no_version_says_so(self):
+        card = {'supportedInterfaces': [{'protocolBinding': 'JSONRPC', 'url': 'http://sut/'}]}
+        runner = runner_for(FakeDispatcher(ok()), agent_card=card)
+        test = a_test(get_task(), preconditions={'protocol_versions': ['1.0']})
+        assert run(runner, test).skip_reason == (
+            'agent card lists no jsonrpc interface for A2A 1.0; it lists no version'
         )
 
     def test_a_card_with_no_interface_for_the_binding_skips(self):

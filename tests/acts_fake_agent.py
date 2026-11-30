@@ -1493,3 +1493,20 @@ __all__ = [
     'VirtualTimeLoop',
     'run_virtual',
 ]
+
+
+# ---------------------------------------------------------------------------
+# Shared test data
+# ---------------------------------------------------------------------------
+
+#: (versions the card lists on the binding, version asked, served?), shared
+#: by the tests of every place that decides whether a version is served.
+SERVED_CASES = [
+    (['1.1'], '1.0', False),
+    (['1.0', '1.1'], '1.0', True),
+    (['1.0.0'], '1.0', True),
+    ([None], '1.0', False),
+    (['1.1'], '1.1', True),
+    (['1.0'], '1.1', False),
+    (['1.10'], '1.1', False),
+]

@@ -85,6 +85,7 @@ from test_suite.acts.streaming import StreamedEvent, evaluate_stream, normalize
 from test_suite.acts.wire_map import (
     binding_for_operation,
     card_interfaces,
+    interface_serving,
     interface_version,
 )
 from test_suite.acts.variables import PathError, Scope, UnresolvedVariable
@@ -681,17 +682,18 @@ class Runner:
 
         if preconditions.protocol_versions:
             # For the binding under test only: an interface for the version on
-            # another binding does not serve a request sent over this one.
-            served = {
-                interface_version(interface)
-                for interface in card_interfaces(card, self.binding)
-            } - {None}
+            # another binding does not serve a request sent over this one. The
+            # same rule picks the interface a run dials.
             absent = [
                 version for version in preconditions.protocol_versions
-                if parse_spec_version(version) not in served
+                if interface_serving(card, self.binding, parse_spec_version(version)) is None
             ]
             if absent:
-                listed = ', '.join(f'{a}.{b}' for a, b in sorted(served)) or 'none'
+                interfaces = card_interfaces(card, self.binding)
+                served = {interface_version(i) for i in interfaces} - {None}
+                listed = ', '.join(f'{a}.{b}' for a, b in sorted(served)) or (
+                    'no version' if interfaces else 'none'
+                )
                 return (
                     f'agent card lists no {self.binding.value} interface for '
                     f'A2A {", ".join(absent)}; it lists {listed}'
