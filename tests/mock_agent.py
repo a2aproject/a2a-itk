@@ -147,6 +147,10 @@ INSTRUCTION_MEDIA_TYPE = 'application/x-protobuf'
 #: subscribes to the task again reads up to it and then has the whole reply.
 TASK_FINISHED = 'task-finished'
 
+#: What an agent says for a client-written artifact it was sent with an
+#: instruction, followed by `:` and the artifact's text.
+ARTIFACT_RECEIVED = 'artifact-received'
+
 #: Media types a message part may declare.
 INPUT_MODES = ('text/plain', 'application/json', INSTRUCTION_MEDIA_TYPE)
 
@@ -341,8 +345,8 @@ _STREAM_ERROR_CODES = {
 _BEHAVIOR_NAME = re.compile(r'^(tck-[a-z0-9]+(?:-[a-z0-9]+)*)\s*(\S*)')
 
 
-def _text_of(message: pb.Message) -> str:
-    """The first text part of a message, or ``''``."""
+def _text_of(message: pb.Message | pb.Artifact) -> str:
+    """The first text part of a message or an artifact, or ``''``."""
     for part in message.parts:
         if part.WhichOneof('content') == 'text':
             return part.text
@@ -1746,7 +1750,14 @@ class MockAgent:
                 _instruction_in(request.message)
             )
             major, minor = record.version
-            reply = '\n'.join(await self._carry_out(instruction, f'{major}.{minor}'))
+            said = await self._carry_out(instruction, f'{major}.{minor}')
+            # A client-written artifact sent with the instruction is
+            # acknowledged after everything the instruction made it say.
+            said += [
+                f'{ARTIFACT_RECEIVED}:{_text_of(update.artifact)}'
+                for update in request.artifact_updates
+            ]
+            reply = '\n'.join(said)
         except Exception as exc:  # noqa: BLE001
             # Whatever went wrong, the agent that sent the instruction is
             # told. Left to end the behavior, it would leave the task working
@@ -1797,7 +1808,8 @@ class MockAgent:
                 f'this agent calls over jsonrpc only, not over {call.transport}'
             )
         behavior = call.WhichOneof('behavior') or 'send_message'
-        if behavior not in ('send_message', 'push_notification', 'resubscribe'):
+        implemented = ('send_message', 'push_notification', 'resubscribe', 'user_artifacts')
+        if behavior not in implemented:
             raise InstructionError(f'this agent does not implement {behavior}')
         if behavior == 'resubscribe' and not call.streaming:
             raise InstructionError('subscribing again needs a streaming call')
@@ -1818,6 +1830,12 @@ class MockAgent:
             config.url = f'{call.push_notification.url}/notifications'
             config.token = 'itk-token'
             config.protocol_version = call.push_notification.protocol_version
+        if behavior == 'user_artifacts':
+            # The task is the one this message creates, so the update names
+            # none, and its generation is the server's to assign.
+            update = request.artifact_updates.add()
+            update.artifact.artifact_id = str(uuid.uuid4())
+            update.artifact.parts.append(_text_part(call.user_artifacts.text))
         params = MessageToDict(request)
 
         if behavior == 'resubscribe':
@@ -1944,6 +1962,7 @@ def _visible(event: pb.StreamResponse, version: tuple[int, int]) -> bool:
 
 
 __all__ = [
+    'ARTIFACT_RECEIVED',
     'CARD_PATH',
     'INSUFFICIENT_TOKEN',
     'JSONRPC_PATH',

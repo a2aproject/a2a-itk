@@ -13,6 +13,9 @@ _END_OF_TRAVERSAL_TOKEN = 'traversal-completed'  # noqa: S105
 # 1.1, so on a call made at an older version the two are the same.
 _RESUBSCRIBE = ('resubscribe', 'resubscribe_from_generation')
 
+#: What the called agent says when it has received a client-written artifact.
+_ARTIFACT_RECEIVED_TOKEN = 'artifact-received'  # noqa: S105
+
 
 def _speaks_1_1(agents: AgentTable, agent_id: str) -> bool:
     """Does the agent speak A2A 1.1 or newer?
@@ -184,7 +187,8 @@ def _traversal_to_instruction(  # noqa: PLR0913
 
     Returns:
         The nested instruction, and the tokens the agents are expected to
-        say: the trace tokens, then the token that ends the traversal.
+        say: the trace tokens, the token that ends the traversal, then what
+        the behavior makes each called agent say.
     """
     current_inst = instruction_pb2.Instruction()
     end_token = _say(
@@ -195,6 +199,9 @@ def _traversal_to_instruction(  # noqa: PLR0913
     hold_task = behavior in _RESUBSCRIBE
     current_inst.return_response.hold_task = hold_task
     trace_tokens = []
+    # What the called agents say about what they were sent, one token per
+    # hop. Each is unique, so finding it shows that its hop did the behavior.
+    behavior_tokens = []
 
     for i in range(len(circuit) - 2, -1, -1):
         u = circuit[i]
@@ -237,10 +244,18 @@ def _traversal_to_instruction(  # noqa: PLR0913
             )
             if since_1_1(version):
                 call_step.call_agent.push_notification.protocol_version = version
-        elif behavior == 'send_message':
+        elif behavior == 'send_message' or (
+            behavior == 'user_artifacts' and not since_1_1(version)
+        ):
+            # Client-written artifacts are A2A 1.1. A call made at an older
+            # version sends the message alone.
             call_step.call_agent.send_message.CopyFrom(
                 instruction_pb2.SendMessageBehavior()
             )
+        elif behavior == 'user_artifacts':
+            text = f'{u}->{v}/{transport}'
+            call_step.call_agent.user_artifacts.text = text
+            behavior_tokens.append(f'{_ARTIFACT_RECEIVED_TOKEN}:{text}')
         elif behavior in _RESUBSCRIBE:
             call_step.call_agent.resubscribe.CopyFrom(
                 instruction_pb2.ResubscribeBehavior()
@@ -252,7 +267,7 @@ def _traversal_to_instruction(  # noqa: PLR0913
 
         current_inst = hop
 
-    return current_inst, [*trace_tokens, end_token]
+    return current_inst, [*trace_tokens, end_token, *behavior_tokens]
 
 
 def create_test_suite(  # noqa: PLR0913
@@ -278,7 +293,11 @@ def create_test_suite(  # noqa: PLR0913
 
     A call made at A2A 1.1 also names that version for the push notification
     config it registers, and with ``resubscribe_from_generation`` it resumes
-    the second subscription from the last generation the caller saw.
+    the second subscription from the last generation the caller saw. With
+    ``user_artifacts`` it sends one client-written artifact, whose text names
+    the hop, and the called agent is expected to say
+    ``artifact-received:<text>``. A call made at an older version is a plain
+    send.
 
     Args:
         sdks: Agent identifiers taking part, traversal start first.
@@ -289,8 +308,8 @@ def create_test_suite(  # noqa: PLR0913
         protocols: Transports to build a circuit for; all three when omitted.
         streaming: Whether hops stream.
         behavior: What each hop asks the next agent to do: ``send_message``,
-            ``push_notification``, ``resubscribe`` or
-            ``resubscribe_from_generation``.
+            ``push_notification``, ``resubscribe``,
+            ``resubscribe_from_generation`` or ``user_artifacts``.
         notification_server_url: Where push notifications are POSTed.
         hop_protocol_version: The A2A version every call is made at, for the
             agents that speak A2A 1.1. ``None`` leaves each call to the
