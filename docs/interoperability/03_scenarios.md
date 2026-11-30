@@ -32,7 +32,7 @@ What each SDK's `itk/scenarios.json` used before the shared sets. Agents are nam
 | --- | --- | --- |
 | `name` | yes | Result key. Must be unique within a run |
 | `sdks` | yes | Agent identifiers. Index 0 is where the traversal starts |
-| `behavior` | yes | `send_message`, `push_notification`, `resubscribe`, `resubscribe_from_generation` or `user_artifacts` |
+| `behavior` | yes | `send_message`, `push_notification`, `resubscribe`, `resubscribe_from_generation`, `user_artifacts` or `long_poll` |
 | `protocols` | no | Transports to walk, one circuit each in the same scenario. Default: all three |
 | `edges` | no | Directed edges as `"i->j"`. Default: complete digraph |
 | `streaming` | no | Stream every hop. Default `false` |
@@ -84,7 +84,7 @@ This produces two executable scenarios, `Star - send message - jsonrpc` and `Sta
 
 `peers: all` is what makes adding an SDK a one-file change: put it in `matrix.yaml` and every `all` scenario picks it up.
 
-The behaviors are `send_message`, `push_notification`, `resubscribe`, `resubscribe_from_generation` and `user_artifacts`; [02_architecture.md](02_architecture.md#behaviors) says what each does.
+The behaviors are `send_message`, `push_notification`, `resubscribe`, `resubscribe_from_generation`, `user_artifacts` and `long_poll`; [02_architecture.md](02_architecture.md#behaviors) says what each does.
 
 What the SUT speaks comes from the run's `sut_protocol_versions` (1.0 and 0.3 when it does not say); what a peer speaks comes from its line in `matrix.yaml`. A scenario whose SUT takes part but does not speak what it asks for is skipped, with the reason in the log, and so is one for which no peer that speaks it is in the matrix yet: a 1.1 scenario resolves to nothing for an SDK that speaks only 1.0. A scenario with explicit `edges` is skipped too when one of the agents it names cannot take part, because positional edges cannot be re-indexed.
 
