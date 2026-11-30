@@ -151,6 +151,10 @@ TASK_FINISHED = 'task-finished'
 #: instruction, followed by `:` and the artifact's text.
 ARTIFACT_RECEIVED = 'artifact-received'
 
+#: What an agent says when a long poll has seen its task finish, followed by
+#: `:` and the generation the task finished at.
+LONG_POLL = 'long-poll'
+
 #: Media types a message part may declare.
 INPUT_MODES = ('text/plain', 'application/json', INSTRUCTION_MEDIA_TYPE)
 
@@ -173,6 +177,9 @@ INTERRUPTED = frozenset({
     pb.TASK_STATE_INPUT_REQUIRED,
     pb.TASK_STATE_AUTH_REQUIRED,
 })
+
+#: The terminal states as JSON names them.
+_TERMINAL_NAMES = frozenset(pb.TaskState.Name(state) for state in TERMINAL)
 
 #: The first A2A version with generation, timeline and message updates.
 V1_1 = (1, 1)
@@ -385,6 +392,20 @@ def _holds(instruction: instruction_pb2.Instruction) -> bool:
     return False
 
 
+def _hold_ms(instruction: instruction_pb2.Instruction) -> int:
+    """How long the instruction asks the agent to keep its task working.
+
+    The largest `hold_ms` of the replies the agent itself gives. As with
+    `hold_task`, one in an instruction it passes on does not count.
+    """
+    step = instruction.WhichOneof('step')
+    if step == 'return_response':
+        return instruction.return_response.hold_ms
+    if step == 'steps':
+        return max((_hold_ms(child) for child in instruction.steps.instructions), default=0)
+    return 0
+
+
 def _agent_texts(reply: dict[str, Any]) -> list[str]:
     """The text an agent says in one response or stream event.
 
@@ -567,6 +588,8 @@ class MockAgent:
     #: How long a `GetTask` naming the task's current generation is held
     #: before it is answered with the unchanged task.
     long_poll_timeout_s = 30.0
+    #: How many times this agent, as a client, polls a task before it gives up.
+    long_polls = 20
 
     def __init__(
         self,
@@ -1770,6 +1793,11 @@ class MockAgent:
             self._set_status(record, pb.TASK_STATE_WORKING, f'{reply}\n{TASK_FINISHED}')
             # Nobody sets this. Canceling the task cancels the wait.
             await asyncio.Event().wait()
+        elif hold_ms := _hold_ms(instruction):
+            # Still working, with nothing to say yet, so a poll has to wait.
+            self._set_status(record, pb.TASK_STATE_WORKING)
+            await asyncio.sleep(hold_ms / 1000)
+            self._set_status(record, pb.TASK_STATE_COMPLETED, reply)
         else:
             self._set_status(record, pb.TASK_STATE_COMPLETED, reply)
 
@@ -1808,7 +1836,9 @@ class MockAgent:
                 f'this agent calls over jsonrpc only, not over {call.transport}'
             )
         behavior = call.WhichOneof('behavior') or 'send_message'
-        implemented = ('send_message', 'push_notification', 'resubscribe', 'user_artifacts')
+        implemented = (
+            'send_message', 'push_notification', 'resubscribe', 'user_artifacts', 'long_poll',
+        )
         if behavior not in implemented:
             raise InstructionError(f'this agent does not implement {behavior}')
         if behavior == 'resubscribe' and not call.streaming:
@@ -1842,6 +1872,8 @@ class MockAgent:
             return await self._send_and_subscribe_again(
                 url, version, params, resume=call.resubscribe.from_last_seen_generation
             )
+        if behavior == 'long_poll':
+            return await self._send_and_poll(url, version, params)
         if not call.streaming:
             return _agent_texts(await self._rpc(url, version, 'SendMessage', params))
         said: list[str] = []
@@ -1907,6 +1939,31 @@ class MockAgent:
                     said.append(text)
         raise InstructionError(f'task {task["id"]} ended before it had finished its reply')
 
+    async def _send_and_poll(
+        self, url: str, version: str, params: dict[str, Any]
+    ) -> list[str]:
+        """Send without waiting, then long-poll the task until it finishes.
+
+        Each `GetTask` names the last generation seen, so the other agent
+        holds it until the task moves on. The reply is the text the finished
+        task says, then `long-poll:` and the generation it finished at.
+        """
+        params.setdefault('configuration', {})['returnImmediately'] = True
+        reply = await self._rpc(url, version, 'SendMessage', params)
+        task = reply.get('task')
+        if task is None:
+            raise InstructionError('a send with returnImmediately was not answered with a task')
+        for _ in range(self.long_polls):
+            if task['status']['state'] in _TERMINAL_NAMES:
+                return [*_agent_texts({'task': task}), f'{LONG_POLL}:{task["generation"]}']
+            task = await self._rpc(
+                url, version, 'GetTask',
+                {'id': task['id'], 'currentGeneration': task['generation']},
+            )
+        raise InstructionError(
+            f'task {task["id"]} did not finish within {self.long_polls} long polls'
+        )
+
     async def _rpc(
         self, url: str, version: str, method: str, params: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1964,6 +2021,7 @@ def _visible(event: pb.StreamResponse, version: tuple[int, int]) -> bool:
 __all__ = [
     'ARTIFACT_RECEIVED',
     'CARD_PATH',
+    'LONG_POLL',
     'INSUFFICIENT_TOKEN',
     'JSONRPC_PATH',
     'VALID_TOKEN',

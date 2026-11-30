@@ -689,6 +689,98 @@ class TestUserArtifacts:
         assert not traverse('user_artifacts', versions=NEWER, customize=refusing)
 
 
+class TestLongPoll:
+    """A call made at A2A 1.1 sends with `returnImmediately` and long-polls
+    the task, which the agent it calls holds in WORKING for a while.
+
+    That the call is unary is checked in the compiler tests only: the mock
+    agent does not ignore `returnImmediately` on a stream, as A2A says a
+    server does.
+    """
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_traversal_among_newer_agents_passes(self, streaming):
+        assert traverse('long_poll', streaming=streaming, versions=NEWER)
+
+    def test_every_call_at_1_1_polls_with_the_last_generation_it_saw(self):
+        sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        assert traverse('long_poll', versions=MIXED, sent=sent)
+        immediate = {
+            agent: sorted(
+                p.get('configuration', {}).get('returnImmediately', False)
+                for p in sent[agent]['SendMessage']
+            )
+            for agent in MIXED
+        }
+        # Only the two newer agents call each other at 1.1.
+        assert immediate == {
+            'current': [False, False, True],
+            'python_v11': [False, True],
+            'ts_v10': [False, False],
+        }
+        polls = [p for agent in MIXED for p in sent[agent].get('GetTask', [])]
+        assert polls
+        assert all(p['currentGeneration'].isdigit() for p in polls)
+        assert 'GetTask' not in sent['ts_v10']
+
+    def test_the_called_agent_holds_its_task_so_the_poll_waits(self):
+        """Without the hold the task could finish before the first poll, and
+        the poll would never be held. On the virtual clock the longest poll
+        is held for about as long as the called agent holds its task."""
+        waited: list[float] = []
+
+        def timing(agents: dict[str, MockAgent]) -> None:
+            agent = agents['current']
+            rpc = agent._rpc
+
+            async def timed(url, version, method, params, *, rpc=rpc):
+                started = asyncio.get_running_loop().time()
+                reply = await rpc(url, version, method, params)
+                if method == 'GetTask':
+                    waited.append(asyncio.get_running_loop().time() - started)
+                return reply
+
+            agent._rpc = timed
+
+        assert traverse('long_poll', versions=MIXED, customize=timing)
+        assert max(waited) >= 0.15
+
+    def test_a_caller_that_does_not_report_its_poll_is_caught(self, caplog):
+        """Every newer agent makes two calls, and each has to report its own
+        poll: the others' reports do not make up for them."""
+
+        def silent(agents: dict[str, MockAgent]) -> None:
+            agent = agents['python_v10']
+            poll = agent._send_and_poll
+
+            async def without_the_report(*args, poll=poll):
+                return [t for t in await poll(*args) if not t.startswith('long-poll:')]
+
+            agent._send_and_poll = without_the_report
+
+        assert not traverse('long_poll', versions=NEWER, customize=silent)
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        assert failure.endswith("['long-poll:', 'long-poll:'] ---")
+
+    def test_a_caller_that_does_not_wait_for_the_task_is_caught(self):
+        """A blocking send gets the finished task, but says no generation."""
+
+        def blocking(agents: dict[str, MockAgent]) -> None:
+            for agent in agents.values():
+                rpc = agent._rpc
+
+                async def send_and_wait(url, version, method, params, *, rpc=rpc):
+                    params.get('configuration', {}).pop('returnImmediately', None)
+                    reply = await rpc(url, version, method, params)
+                    if method == 'SendMessage':
+                        reply['task']['generation'] = 'none'
+                    return reply
+
+                agent._rpc = send_and_wait
+
+        assert not traverse('long_poll', versions=NEWER, customize=blocking)
+
+
 class TestATraversalThatDidNotWorkFails:
     """Each agent here breaks one thing. The harness has to notice."""
 
