@@ -47,7 +47,7 @@ from test_suite.acts.schema import (
 from test_suite.acts.wire_map import (
     WELL_KNOWN_AGENT_CARD_PATH,
     card_interfaces,
-    interface_version,
+    interface_serving,
 )
 from test_suite.launcher import Cluster, TargetSpec
 from test_suite.launcher.config import mount_dir
@@ -320,50 +320,18 @@ async def fetch_agent_card(
             raise ActsRunError(f'cannot read the agent card at {url}: {exc}') from exc
 
 
-def _pick_interface(
-    candidates: list[dict[str, Any]], spec_version: str
-) -> dict[str, Any] | None:
-    """The interface a run at ``spec_version`` should dial, or None.
-
-    In order of preference:
-
-    1. An interface advertising exactly the run version.
-    2. The newest interface of the same major version that is newer than the
-       run version. A minor version is backward compatible within its major,
-       so this is how a run asks whether a newer server still behaves as an
-       older one.
-    3. An interface that advertises no version, which rules nothing out.
-
-    An interface of an older minor or of another major is never picked, nor
-    is one whose `protocolVersion` cannot be read as a version. It answers
-    every request for the run version with a version error, and a run against
-    it would report the whole corpus as conformance failures when the truth
-    is that the agent does not offer this version on this binding.
-    """
-    version = parse_spec_version(spec_version)
-    advertised = [(interface_version(i), i) for i in candidates]
-
-    for found, interface in advertised:
-        if found == version:
-            return interface
-
-    newer = [
-        (found, interface) for found, interface in advertised
-        if found is not None and found[0] == version[0] and found > version
-    ]
-    if newer:
-        return max(newer, key=lambda pair: pair[0])[1]
-
-    return next((i for i in candidates if not i.get('protocolVersion')), None)
-
-
 def interface_for(
     card: dict[str, Any], binding: TransportBinding, spec_version: str
 ) -> tuple[str, str | None]:
     """Where ``binding`` is served for a run at ``spec_version``, per the card.
 
-    Returns the interface's URL and the protocol version it advertises, which
-    is not always the run version; see :func:`_pick_interface`.
+    Returns the URL of the interface for exactly the run version and the
+    `protocolVersion` it writes (a patch component, if any, kept); see
+    :func:`test_suite.acts.wire_map.interface_serving`. An interface for
+    another version, or for none, is never dialed: it answers every request
+    for the run version with a version error, and the run would report the
+    whole corpus as conformance failures when the truth is that the agent
+    does not offer this version on this binding.
 
     Raises:
         ActsRunError: The card offers no interface on ``binding`` that a run
@@ -379,9 +347,11 @@ def interface_for(
             f'it lists {advertised or "nothing"}'
         )
 
-    chosen = _pick_interface(candidates, spec_version)
+    chosen = interface_serving(card, binding, parse_spec_version(spec_version))
     if chosen is None:
-        listed = ', '.join(str(i.get('protocolVersion')) for i in candidates)
+        listed = ', '.join(
+            str(i.get('protocolVersion') or '(no protocolVersion)') for i in candidates
+        )
         raise ActsRunError(
             f'the agent card advertises no {binding.value} interface for A2A '
             f'{spec_version}; its {binding.value} interfaces are for {listed}'
@@ -403,14 +373,7 @@ def build_dispatcher(
     ``base_url`` is the agent's HTTP root — where the card lives — which is
     not necessarily where the binding is mounted.
     """
-    url, advertised = interface_for(card, binding, spec_version)
-    found = interface_version({'protocolVersion': advertised})
-    if found is not None and found != parse_spec_version(spec_version):
-        logger.info(
-            'Running at A2A %s against the %s interface the card advertises '
-            'for A2A %s.',
-            spec_version, binding.value, advertised,
-        )
+    url, _ = interface_for(card, binding, spec_version)
     return _dispatcher_at(url, binding, base_url)
 
 
@@ -488,14 +451,8 @@ class OtherVersionInterfaces:
         except ValueError:
             # Not a version any card could list.
             return None
-        url = next(
-            (
-                str(interface.get('url') or '')
-                for interface in card_interfaces(self._card, self._binding)
-                if interface_version(interface) == wanted
-            ),
-            '',
-        )
+        interface = interface_serving(self._card, self._binding, wanted)
+        url = str(interface.get('url') or '') if interface is not None else ''
         if not url:
             return None
 
@@ -1008,9 +965,8 @@ def to_report(
         # the same interface before it sent anything.
         advertised = None
     if advertised is not None:
-        # The version the dialed interface advertises. It differs from
-        # `spec_version` when the card has no interface for exactly the run
-        # version and a newer one of the same major was used instead.
+        # The version the dialed interface writes: the run version, as the
+        # card spells it (a patch component, if any, kept).
         env['interface_protocol_version'] = str(advertised)
     return report_writer.build(
         run_result.results,

@@ -39,6 +39,7 @@ from acts_runner import (
 from test_suite.acts import LoadedSuite, load_suite
 from test_suite.acts.runner import UNSATISFIABLE, Outcome, TestResult
 from test_suite.acts.schema import Level, TransportBinding
+from tests.acts_fake_agent import SERVED_CASES
 
 
 MANIFEST = (
@@ -412,7 +413,9 @@ class TestExternalSutUrl:
 
         async def fake_fetch_card(base_url, **kwargs):
             assert base_url == 'http://external.sut:8788'
-            return {'supportedInterfaces': [{'protocolBinding': 'JSONRPC', 'url': base_url}]}
+            return {'supportedInterfaces': [
+                {'protocolBinding': 'JSONRPC', 'url': base_url, 'protocolVersion': '1.0'},
+            ]}
 
         class _DummyDispatcher:
             binding = TransportBinding.JSONRPC
@@ -656,12 +659,13 @@ def _interface(version: str | None, url: str, binding: str = 'JSONRPC') -> dict:
 
 
 class TestWhichInterfaceARunDials:
-    """`interface_for` picks the card's interface for the run version.
+    """`interface_for` picks the card's interface for exactly the run version.
 
-    The wrong pick is expensive in both directions: an interface for another
-    version answers every request with a version error, which reads as a
-    report full of conformance failures, and refusing a usable interface
-    loses the run.
+    An interface serves only the version it names. One for another version
+    answers every request with a version error, which reads as a report full
+    of conformance failures, so the run stops with a configuration error
+    instead. The same rule decides `protocol_versions` and where a step sent
+    as another version goes (`TestOneRuleForServedVersions`).
     """
 
     def pick(self, spec_version: str, *interfaces: dict) -> tuple[str, str | None]:
@@ -680,19 +684,17 @@ class TestWhichInterfaceARunDials:
         assert self.pick('1.0', *card) == ('http://sut/v10', '1.0')
         assert self.pick('1.1', *card) == ('http://sut/v11', '1.1')
 
-    def test_a_newer_minor_serves_an_older_run(self):
-        """How a 1.0 run asks whether a 1.1 server still behaves as 1.0."""
-        assert self.pick('1.0', _interface('1.1', 'http://sut/v11')) == (
-            'http://sut/v11', '1.1',
-        )
-
-    def test_the_newest_of_several_newer_minors_is_used(self):
-        card = (
-            _interface('1.1', 'http://sut/v11'),
-            _interface('1.10', 'http://sut/v110'),
-            _interface('1.9', 'http://sut/v19'),
-        )
-        assert self.pick('1.0', *card) == ('http://sut/v110', '1.10')
+    def test_a_newer_minor_does_not_serve_an_older_run(self):
+        """A 1.1 interface may refuse a 1.0 request; nothing in A2A says it
+        must serve one. A run at 1.0 needs an interface for 1.0."""
+        with pytest.raises(ActsRunError) as exc:
+            self.pick(
+                '1.0',
+                _interface('1.1', 'http://sut/v11'),
+                _interface('1.10', 'http://sut/v110'),
+            )
+        assert 'no jsonrpc interface for A2A 1.0' in str(exc.value)
+        assert '1.1, 1.10' in str(exc.value)
 
     def test_an_older_minor_is_a_configuration_error(self):
         """A 1.0 interface answers a 1.1 request with a version error, so the
@@ -712,26 +714,34 @@ class TestWhichInterfaceARunDials:
         with pytest.raises(ActsRunError, match='no jsonrpc interface for A2A 1.0'):
             self.pick('1.0', _interface('2.0', 'http://sut/v20'))
 
-    def test_an_interface_without_a_version_is_the_last_resort(self):
+    def test_an_interface_without_a_version_serves_none(self):
+        """A2A requires the field, so an interface that leaves it out says
+        nothing about which version it serves."""
         card = (_interface(None, 'http://sut/any'), _interface('1.1', 'http://sut/v11'))
         assert self.pick('1.1', *card) == ('http://sut/v11', '1.1')
-        assert self.pick('1.0', *card) == ('http://sut/v11', '1.1')
-        assert self.pick('1.2', *card) == ('http://sut/any', None)
+        for version in ('1.0', '1.2'):
+            with pytest.raises(ActsRunError, match=f'no jsonrpc interface for A2A {version}'):
+                self.pick(version, *card)
+        with pytest.raises(ActsRunError) as exc:
+            self.pick('1.0', _interface(None, 'http://sut/any'))
+        assert 'interfaces are for (no protocolVersion)' in str(exc.value)
 
     def test_a_patch_component_on_the_card_is_ignored(self):
         card = (_interface(None, 'http://sut/any'), _interface('1.0.0', 'http://sut/v10'))
         assert self.pick('1.0', *card) == ('http://sut/v10', '1.0.0')
 
-    @pytest.mark.parametrize(('advertised', 'logged'), [
-        ('1.0', False), ('1.0.0', False), ('1.0.3', False), ('1.1', True), ('1.1.0', True),
+    @pytest.mark.parametrize(('advertised', 'served'), [
+        ('1.0', True), ('1.0.0', True), ('1.0.3', True), ('1.1', False), ('1.1.0', False),
     ])
-    def test_a_patch_component_alone_is_not_logged_as_another_version(
-        self, caplog, advertised, logged
-    ):
+    def test_build_dispatcher_dials_only_the_run_version(self, advertised, served):
         card = {'supportedInterfaces': [_interface(advertised, 'http://sut/v1')]}
-        with caplog.at_level('INFO', logger=acts_runner.logger.name):
-            acts_runner.build_dispatcher(card, TransportBinding.JSONRPC, 'http://sut', '1.0')
-        assert ('against the jsonrpc interface the card advertises' in caplog.text) is logged
+        if served:
+            assert acts_runner.build_dispatcher(
+                card, TransportBinding.JSONRPC, 'http://sut', '1.0',
+            ) is not None
+        else:
+            with pytest.raises(ActsRunError, match='no jsonrpc interface for A2A 1.0'):
+                acts_runner.build_dispatcher(card, TransportBinding.JSONRPC, 'http://sut', '1.0')
 
     @pytest.mark.parametrize('written', ['v1.0', '1', 'latest', '1.0-rc'])
     def test_a_version_that_cannot_be_read_is_never_used(self, written):
@@ -993,17 +1003,59 @@ class TestTheReportNamesTheVersion:
         assert report['spec_version'] == '1.1'
         assert report['environment']['interface_protocol_version'] == '1.1'
 
-    def test_the_interface_version_is_recorded_when_it_differs(self):
-        """A 1.0 run against a 1.1 interface is a 1.0 result, and the report
-        says which interface produced it."""
-        card = {'supportedInterfaces': [_interface('1.1', 'http://sut/v11')]}
+    def test_the_interface_version_is_written_as_the_card_writes_it(self):
+        card = {'supportedInterfaces': [_interface('1.0.0', 'http://sut/v10')]}
         report = self._report(spec_version='1.0', card=card)
         assert report['spec_version'] == '1.0'
-        assert report['environment']['interface_protocol_version'] == '1.1'
+        assert report['environment']['interface_protocol_version'] == '1.0.0'
+
+    def test_a_card_without_the_run_version_records_no_interface(self):
+        card = {'supportedInterfaces': [_interface('1.1', 'http://sut/v11')]}
+        report = self._report(spec_version='1.0', card=card)
+        assert 'interface_protocol_version' not in report['environment']
 
     def test_a_run_without_a_card_records_no_interface(self):
         report = self._report(spec_version='1.0', card={})
         assert 'interface_protocol_version' not in report['environment']
+
+class TestOneRuleForServedVersions:
+    """Picking the interface a run dials and routing a step sent as another
+    version's client ask the same thing as `protocol_versions`: does the card
+    list an interface for exactly this version on this binding?
+
+    Two rules once disagreed: a 1.0 run used a card's 1.1 interface, while a
+    test that needs a 1.0 interface was skipped at 1.1. A test such as
+    `STREAM-MSGUPD-002` then ran in neither run. The precondition side is in
+    `tests/test_acts_runner.py`, on the same `SERVED_CASES`.
+    """
+
+    @pytest.mark.parametrize(('listed', 'version', 'served'), SERVED_CASES)
+    def test_dialing_and_routing_agree(self, monkeypatch, listed, version, served):
+        card = {'supportedInterfaces': [
+            _interface(v, f'http://sut/{i}') for i, v in enumerate(listed)
+        ]}
+        try:
+            acts_runner.interface_for(card, TransportBinding.JSONRPC, version)
+        except ActsRunError:
+            dialed = False
+        else:
+            dialed = True
+
+        # Constructed for a run at another version the card serves, so the
+        # constructor's own lookup succeeds.
+        monkeypatch.setattr(acts_runner, '_dispatcher_at', lambda url, *_: url)
+        expected = next(
+            (f'http://sut/{i}' for i, v in enumerate(listed)
+             if v is not None and v.split('.')[:2] == version.split('.')),
+            None,
+        )
+        card['supportedInterfaces'].append(_interface('9.0', 'http://sut/run'))
+        routed = acts_runner.OtherVersionInterfaces(
+            card, TransportBinding.JSONRPC, 'http://sut', '9.0', 'primary',
+        )(version)
+
+        assert (dialed, routed) == (served, expected)
+
 
 class TestInterfacesForOtherVersions:
     """`OtherVersionInterfaces`: where a step sent as another version goes."""

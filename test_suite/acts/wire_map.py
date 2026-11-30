@@ -420,6 +420,27 @@ def interface_version(interface: Mapping[str, Any]) -> tuple[int, int] | None:
     return (int(match[1]), int(match[2])) if match else None
 
 
+def interface_serving(
+    card: Mapping[str, Any], binding: TransportBinding, version: tuple[int, int]
+) -> Mapping[str, Any] | None:
+    """The card's interface on ``binding`` for exactly ``version``, if any.
+
+    The one rule for whether an agent serves an A2A version on a binding,
+    used to pick the interface a run dials, to meet `protocol_versions`, and
+    to route a step sent as another version's client. An interface serves
+    only the version its `protocolVersion` names: A2A has an agent list one
+    interface per version, and one that is asked for another version answers
+    with a version error. An interface that names no version serves none.
+    """
+    return next(
+        (
+            interface for interface in card_interfaces(card, binding)
+            if interface_version(interface) == version
+        ),
+        None,
+    )
+
+
 def http_status_for_grpc(grpc_status: str) -> int:
     """Canonical HTTP status for a gRPC status name; 500 when unrecognised."""
     return GRPC_STATUS_TO_HTTP.get(grpc_status, 500)
