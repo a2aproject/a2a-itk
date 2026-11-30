@@ -27,6 +27,8 @@ Per SDK, per night, the nightly set walks the SUT against each of the nine peer 
 
 That is up to 9 peers x 3 transports x 4 variants = 108 scenarios before exclusions, each a pass/fail of its own. The PR set is a four-peer star with the same variants, plus the SUT's own lines.
 
+A SUT that declares A2A 1.1 in `sut_protocol_versions` also runs, against every peer line that speaks 1.1, `resubscribe_from_generation`, `live_message`, `user_artifacts`, `multi_turn` and `long_poll`: in the PR set as one star each, and in the nightly set one peer at a time, with `send_message` forced to 1.0 and two relay chains as well. Which lines speak 1.1 is in `matrix.yaml`; while none does, only the relay chains run.
+
 ## Known failures
 
 Pairs that are known not to work are excluded in [`known_failures.yaml`](../../known_failures.yaml). Each entry says which SUT, which peer(s), which transports or behaviours, and why, and is logged on every run it affects. The list is not repeated here, because it changes as SDKs fix things; the file is short and the reason sits next to each entry. What actually passed last night is on the [dashboard](https://a2aproject.github.io/a2a-itk/dashboard/).
