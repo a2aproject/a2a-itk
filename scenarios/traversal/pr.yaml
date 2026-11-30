@@ -1,9 +1,9 @@
 # PR tier: a star of the SUT against a small, fixed peer set — the common
 # core of what the five repos each used to list, python and go on both lines.
 #
-# Peers are explicit rather than `peers: all`: the full matrix is nine agents
-# per scenario against today's five, and that cost has not been measured yet.
-# Nightly already runs the full set.
+# The first three stars name their peers rather than using `peers: all`: the
+# full matrix is nine agents per scenario against today's five, and that cost
+# has not been measured yet. Nightly already runs the full set.
 #
 # `include_own_lines` adds the SUT's own released lines on top, and needs
 # `sut_sdk` passed with the run.
@@ -15,6 +15,11 @@
 # A peer that speaks a newer A2A version than the SUT joins these stars like
 # any other named peer, but `include_own_lines` adds only the SUT's own lines
 # that are not newer than it.
+#
+# The stars after those are about A2A 1.1, one for each behavior it adds,
+# and run only for a SUT that speaks it. Their peers are every line in
+# matrix.yaml that speaks 1.1 too: one agent per such line, which is the
+# size to cost as SDKs add their 1.1 lines.
 
 tests:
   - schema: traversal/v1
@@ -63,3 +68,61 @@ tests:
     transports: [jsonrpc, grpc, http_json]
     behavior: resubscribe
     streaming: true
+
+  - schema: traversal/v1
+    name: PR - star - resubscribe from generation
+    tier: pr
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: resubscribe_from_generation
+    streaming: true
+
+  - schema: traversal/v1
+    name: PR - star - live message
+    tier: pr
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: live_message
+
+  - schema: traversal/v1
+    name: PR - star - user artifacts
+    tier: pr
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: user_artifacts
+    streaming_variants: [false, true]
+
+  - schema: traversal/v1
+    name: PR - star - multi turn
+    tier: pr
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: multi_turn
+    streaming: true
+
+  - schema: traversal/v1
+    name: PR - star - long poll
+    tier: pr
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: long_poll
