@@ -349,6 +349,75 @@ class TestUserArtifacts:
         assert build(agents, behavior='user_artifacts') == build(agents, behavior='send_message')
 
 
+def own_hold_ms(call: instruction_pb2.CallAgent) -> int:
+    """The `hold_ms` of the reply the called agent gives itself."""
+    inner = call.instruction
+    if inner.WhichOneof('step') == 'return_response':
+        return inner.return_response.hold_ms
+    return inner.steps.instructions[0].return_response.hold_ms
+
+
+class TestLongPoll:
+    """With ``long_poll`` every call made at A2A 1.1 polls the task it
+    starts, and the agent it calls holds that task in WORKING for a while."""
+
+    AGENTS = TestWhatACallAt11Asks.AGENTS
+    RING = TestWhatACallAt11Asks.RING
+
+    def test_a_call_at_1_1_polls_and_its_callee_holds_the_task(self):
+        instruction, _ = build(table(**self.AGENTS), edges=self.RING, behavior='long_poll')
+        assert {
+            hop: (call.WhichOneof('behavior'), own_hold_ms(call))
+            for hop, call in calls(instruction).items()
+        } == {
+            'current->a': ('send_message', 0),
+            'a->b': ('long_poll', 200),
+            'b->current': ('send_message', 0),
+        }
+
+    def test_only_the_called_agent_is_asked_to_hold(self):
+        """The hold is on the reply the called agent gives itself, not on the
+        replies of the agents after it."""
+        instruction, _ = build(table(a=V11, b=V11, c=V11), behavior='long_poll')
+        held = []
+        while instruction.WhichOneof('step') == 'steps':
+            said, call = instruction.steps.instructions
+            held.append(said.return_response.hold_ms)
+            instruction = call.call_agent.instruction
+        held.append(instruction.return_response.hold_ms)
+        # The harness calls the first agent itself, without a long poll.
+        assert held == [0] + [200] * (len(held) - 1)
+
+    def test_a_long_poll_is_not_streamed(self):
+        """It sends with `returnImmediately`, which a stream ignores. An older
+        call keeps the streaming the scenario asked for."""
+        instruction, _ = build(
+            table(**self.AGENTS), edges=self.RING, behavior='long_poll', streaming=True
+        )
+        assert {hop: call.streaming for hop, call in calls(instruction).items()} == {
+            'current->a': True, 'a->b': False, 'b->current': True,
+        }
+
+    def test_each_call_at_1_1_is_expected_to_report_its_poll(self):
+        _, tokens = build(table(a=V11, b=V11, c=V11), behavior='long_poll')
+        end = tokens.index('traversal-completed:jsonrpc served:1.1')
+        assert tokens[end + 1:] == ['long-poll:'] * 6
+
+    def test_a_call_forced_to_1_0_does_not_poll(self):
+        instruction, tokens = build(
+            table(a=V11, b=V11), behavior='long_poll', hop_protocol_version='1.0'
+        )
+        assert {
+            (call.WhichOneof('behavior'), own_hold_ms(call))
+            for call in calls(instruction).values()
+        } == {('send_message', 0)}
+        assert 'long-poll:' not in tokens
+
+    def test_among_older_agents_it_is_send_message(self):
+        agents = table(a=V10, b=V10, c=V10)
+        assert build(agents, behavior='long_poll') == build(agents, behavior='send_message')
+
+
 class TestForcingTheVersion:
     def test_a_call_made_by_an_agent_that_speaks_1_1_is_forced(self):
         agents = table(current=V10, python_v11=V11, go_v11=V11)
