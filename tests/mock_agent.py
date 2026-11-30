@@ -155,6 +155,10 @@ ARTIFACT_RECEIVED = 'artifact-received'
 #: `:` and the generation the task finished at.
 LONG_POLL = 'long-poll'
 
+#: What an agent says when an answer it sent at an outdated generation was
+#: refused, as it should have been.
+GENERATION_MISMATCH_OK = 'generation-mismatch:ok'
+
 #: Media types a message part may declare.
 INPUT_MODES = ('text/plain', 'application/json', INSTRUCTION_MEDIA_TYPE)
 
@@ -389,6 +393,19 @@ def _holds(instruction: instruction_pb2.Instruction) -> bool:
         return instruction.return_response.hold_task
     if step == 'steps':
         return any(_holds(child) for child in instruction.steps.instructions)
+    return False
+
+
+def _awaits_input(instruction: instruction_pb2.Instruction) -> bool:
+    """Does the instruction ask the agent for input before it carries it out?
+
+    As with `hold_task`, only the replies the agent itself gives count.
+    """
+    step = instruction.WhichOneof('step')
+    if step == 'return_response':
+        return instruction.return_response.await_input
+    if step == 'steps':
+        return any(_awaits_input(child) for child in instruction.steps.instructions)
     return False
 
 
@@ -1772,6 +1789,11 @@ class MockAgent:
             instruction = instruction_pb2.Instruction.FromString(
                 _instruction_in(request.message)
             )
+            if _awaits_input(instruction):
+                # Whatever the next message says, it is the input asked for.
+                self._set_status(record, pb.TASK_STATE_INPUT_REQUIRED)
+                await self._next_request(record)
+                self._set_status(record, pb.TASK_STATE_WORKING)
             major, minor = record.version
             said = await self._carry_out(instruction, f'{major}.{minor}')
             # A client-written artifact sent with the instruction is
@@ -1837,12 +1859,19 @@ class MockAgent:
             )
         behavior = call.WhichOneof('behavior') or 'send_message'
         implemented = (
-            'send_message', 'push_notification', 'resubscribe', 'user_artifacts', 'long_poll',
+            'send_message',
+            'push_notification',
+            'resubscribe',
+            'user_artifacts',
+            'long_poll',
+            'multi_turn',
         )
         if behavior not in implemented:
             raise InstructionError(f'this agent does not implement {behavior}')
         if behavior == 'resubscribe' and not call.streaming:
             raise InstructionError('subscribing again needs a streaming call')
+        if behavior == 'multi_turn' and not call.streaming:
+            raise InstructionError('answering a task that asks for input needs a streaming call')
         if behavior == 'push_notification' and not call.push_notification.url:
             raise InstructionError('push_notification names no url')
         url, version = await self._interface_of(call)
@@ -1874,6 +1903,10 @@ class MockAgent:
             )
         if behavior == 'long_poll':
             return await self._send_and_poll(url, version, params)
+        if behavior == 'multi_turn':
+            return await self._send_and_answer(
+                url, version, params, stale_attempt=call.multi_turn.stale_attempt
+            )
         if not call.streaming:
             return _agent_texts(await self._rpc(url, version, 'SendMessage', params))
         said: list[str] = []
@@ -1964,6 +1997,70 @@ class MockAgent:
             f'task {task["id"]} did not finish within {self.long_polls} long polls'
         )
 
+    async def _send_and_answer(
+        self, url: str, version: str, params: dict[str, Any], *, stale_attempt: bool
+    ) -> list[str]:
+        """Stream until the task asks for input, then answer it.
+
+        The answer names the generation last seen on the stream in
+        `ifGenerationMatch`. With ``stale_attempt`` an answer that names the
+        generation before it is sent first, and has to be refused with a
+        generation mismatch. The reply is the text of the finished task, and
+        `generation-mismatch:ok` after it when the stale answer was refused.
+        """
+        task_id = generation = None
+        opening = self._rpc_stream(url, version, 'SendStreamingMessage', params)
+        async with contextlib.aclosing(opening):
+            async for event in opening:
+                update = event.get('task') or event.get('statusUpdate') or {}
+                task_id = update.get('id') or update.get('taskId') or task_id
+                generation = update.get('generation', generation)
+                state = update.get('status', {}).get('state')
+                if state == 'TASK_STATE_INPUT_REQUIRED':
+                    break
+                if state in _TERMINAL_NAMES:
+                    raise InstructionError(f'task {task_id} finished without asking for input')
+            else:
+                raise InstructionError('the stream ended before the task asked for input')
+
+        if generation is None:
+            raise InstructionError(f'task {task_id} reported no generation before it asked for input')
+        if int(generation) < 2:
+            # The generation before it would be 0, which an agent may read
+            # as no generation at all, and accept.
+            raise InstructionError(
+                f'task {task_id} asked for input at generation {generation}, before it had changed'
+            )
+        said: list[str] = []
+        if stale_attempt:
+            # Only the JSON-RPC code is checked: this agent calls over JSON-RPC.
+            body = await self._answer(url, version, task_id, int(generation) - 1)
+            if body.get('error', {}).get('code') != TASK_GENERATION_MISMATCH.code:
+                raise InstructionError(
+                    f'an answer at an outdated generation was not refused with a '
+                    f'generation mismatch: {body.get("error") or "it was accepted"}'
+                )
+            said.append(GENERATION_MISMATCH_OK)
+        reply = _result('SendMessage', await self._answer(url, version, task_id, int(generation)))
+        return [*_agent_texts(reply), *said]
+
+    async def _answer(
+        self, url: str, version: str, task_id: str, generation: int
+    ) -> dict[str, Any]:
+        """Send the input a task asked for, at ``generation``; the whole response."""
+        answer = pb.SendMessageRequest()
+        answer.message.message_id = str(uuid.uuid4())
+        answer.message.task_id = task_id
+        answer.message.role = pb.ROLE_USER
+        answer.message.parts.append(_text_part('here is the input'))
+        answer.configuration.if_generation_match = generation
+        response = await self._client.post(
+            url,
+            headers={VERSION_HEADER: version},
+            json=_envelope('SendMessage', MessageToDict(answer)),
+        )
+        return response.json()
+
     async def _rpc(
         self, url: str, version: str, method: str, params: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2021,6 +2118,7 @@ def _visible(event: pb.StreamResponse, version: tuple[int, int]) -> bool:
 __all__ = [
     'ARTIFACT_RECEIVED',
     'CARD_PATH',
+    'GENERATION_MISMATCH_OK',
     'LONG_POLL',
     'INSUFFICIENT_TOKEN',
     'JSONRPC_PATH',
