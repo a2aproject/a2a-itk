@@ -418,6 +418,75 @@ class TestLongPoll:
         assert build(agents, behavior='long_poll') == build(agents, behavior='send_message')
 
 
+def own_response(call: instruction_pb2.CallAgent) -> instruction_pb2.ReturnResponse:
+    """The reply the called agent gives itself."""
+    inner = call.instruction
+    if inner.WhichOneof('step') == 'return_response':
+        return inner.return_response
+    return inner.steps.instructions[0].return_response
+
+
+class TestMultiTurn:
+    """With ``multi_turn`` the agent called at A2A 1.1 asks for input first,
+    and the calling agent answers once at an outdated generation, which has
+    to be refused, and then at the right one."""
+
+    AGENTS = TestWhatACallAt11Asks.AGENTS
+    RING = TestWhatACallAt11Asks.RING
+
+    def test_a_call_at_1_1_answers_and_its_callee_asks_for_input(self):
+        instruction, _ = build(table(**self.AGENTS), edges=self.RING, behavior='multi_turn')
+        assert {
+            hop: (
+                call.WhichOneof('behavior'),
+                call.multi_turn.stale_attempt,
+                own_response(call).await_input,
+            )
+            for hop, call in calls(instruction).items()
+        } == {
+            'current->a': ('send_message', False, False),
+            'a->b': ('multi_turn', True, True),
+            'b->current': ('send_message', False, False),
+        }
+
+    def test_only_the_called_agent_is_asked_for_input(self):
+        instruction, _ = build(table(a=V11, b=V11, c=V11), behavior='multi_turn')
+        asked = []
+        while instruction.WhichOneof('step') == 'steps':
+            said, call = instruction.steps.instructions
+            asked.append(said.return_response.await_input)
+            instruction = call.call_agent.instruction
+        asked.append(instruction.return_response.await_input)
+        # The harness calls the first agent itself, and answers nothing.
+        assert asked == [False] + [True] * (len(asked) - 1)
+
+    def test_the_call_streams_whatever_the_scenario_says(self):
+        """It reads the stream until the task asks for input."""
+        instruction, _ = build(table(**self.AGENTS), edges=self.RING, behavior='multi_turn')
+        assert {hop: call.streaming for hop, call in calls(instruction).items()} == {
+            'current->a': False, 'a->b': True, 'b->current': False,
+        }
+
+    def test_each_call_at_1_1_is_expected_to_report_the_refusal(self):
+        _, tokens = build(table(a=V11, b=V11, c=V11), behavior='multi_turn')
+        end = tokens.index('traversal-completed:jsonrpc served:1.1')
+        assert tokens[end + 1:] == ['generation-mismatch:ok'] * 6
+
+    def test_a_call_forced_to_1_0_is_send_message(self):
+        instruction, tokens = build(
+            table(a=V11, b=V11), behavior='multi_turn', hop_protocol_version='1.0'
+        )
+        assert {
+            (call.WhichOneof('behavior'), own_response(call).await_input)
+            for call in calls(instruction).values()
+        } == {('send_message', False)}
+        assert 'generation-mismatch:ok' not in tokens
+
+    def test_among_older_agents_it_is_send_message(self):
+        agents = table(a=V10, b=V10, c=V10)
+        assert build(agents, behavior='multi_turn') == build(agents, behavior='send_message')
+
+
 class TestForcingTheVersion:
     def test_a_call_made_by_an_agent_that_speaks_1_1_is_forced(self):
         agents = table(current=V10, python_v11=V11, go_v11=V11)

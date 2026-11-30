@@ -189,11 +189,17 @@ class TestProtocolVersionFields:
         with pytest.raises(ValidationError, match=field):
             TraversalScenarioV1.model_validate(_scenario(**{field: value}))
 
-    def test_resubscribe_from_generation_is_a_behavior(self):
+    @pytest.mark.parametrize('behavior', [
+        Behavior.RESUBSCRIBE_FROM_GENERATION,
+        Behavior.USER_ARTIFACTS,
+        Behavior.LONG_POLL,
+        Behavior.MULTI_TURN,
+    ])
+    def test_a_behavior_for_a2a_1_1_is_a_behavior(self, behavior):
         s = TraversalScenarioV1.model_validate(
-            _scenario(behavior='resubscribe_from_generation')
+            _scenario(behavior=behavior.value, streaming=False)
         )
-        assert s.behavior is Behavior.RESUBSCRIBE_FROM_GENERATION
+        assert s.behavior is behavior
 
 
 class TestEntry:

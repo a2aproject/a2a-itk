@@ -55,6 +55,7 @@ class Behavior(str, enum.Enum):
     RESUBSCRIBE_FROM_GENERATION = 'resubscribe_from_generation'
     USER_ARTIFACTS = 'user_artifacts'
     LONG_POLL = 'long_poll'
+    MULTI_TURN = 'multi_turn'
 
 
 class Expand(str, enum.Enum):
