@@ -295,6 +295,60 @@ class TestWhatACallAt11Asks:
             assert not call.resubscribe.from_last_seen_generation
 
 
+class TestUserArtifacts:
+    """With ``user_artifacts`` every call made at A2A 1.1 sends one artifact
+    whose text names its hop, and the agent it calls is expected to say so."""
+
+    AGENTS = TestWhatACallAt11Asks.AGENTS
+    RING = TestWhatACallAt11Asks.RING
+
+    def test_a_call_at_1_1_sends_an_artifact_and_an_older_call_a_message(self):
+        instruction, _ = build(table(**self.AGENTS), edges=self.RING, behavior='user_artifacts')
+        assert {
+            hop: (call.WhichOneof('behavior'), call.user_artifacts.text)
+            for hop, call in calls(instruction).items()
+        } == {
+            'current->a': ('send_message', ''),
+            'a->b': ('user_artifacts', 'a->b/jsonrpc'),
+            'b->current': ('send_message', ''),
+        }
+
+    def test_each_artifact_is_acknowledged_by_a_token_of_its_own(self):
+        """One per hop, after the end of the traversal."""
+        _, tokens = build(table(a=V11, b=V11, c=V11), behavior='user_artifacts')
+        end = tokens.index('traversal-completed:jsonrpc served:1.1')
+        assert sorted(tokens[end + 1:]) == [
+            f'artifact-received:{hop}/jsonrpc'
+            for hop in ('a->b', 'a->c', 'b->a', 'b->c', 'c->a', 'c->b')
+        ]
+
+    def test_every_transport_names_its_own_artifacts(self):
+        _, tokens = test_suite.create_test_suite(
+            ['a', 'b'], table(a=V11, b=V11), behavior='user_artifacts',
+            protocols=['jsonrpc', 'grpc'],
+        )
+        received = sorted(t for t in tokens if t.startswith('artifact-received:'))
+        assert received == [
+            'artifact-received:a->b/grpc', 'artifact-received:a->b/jsonrpc',
+            'artifact-received:b->a/grpc', 'artifact-received:b->a/jsonrpc',
+        ]
+
+    def test_a_call_forced_to_1_0_sends_no_artifact(self):
+        instruction, tokens = build(
+            table(a=V11, b=V11), behavior='user_artifacts', hop_protocol_version='1.0'
+        )
+        assert {call.WhichOneof('behavior') for call in calls(instruction).values()} == {
+            'send_message'
+        }
+        assert not [t for t in tokens if t.startswith('artifact-received:')]
+
+    def test_among_older_agents_it_is_send_message(self):
+        """No artifact is sent and none is expected, so the instruction is
+        the one `send_message` builds."""
+        agents = table(a=V10, b=V10, c=V10)
+        assert build(agents, behavior='user_artifacts') == build(agents, behavior='send_message')
+
+
 class TestForcingTheVersion:
     def test_a_call_made_by_an_agent_that_speaks_1_1_is_forced(self):
         agents = table(current=V10, python_v11=V11, go_v11=V11)
