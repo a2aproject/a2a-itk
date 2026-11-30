@@ -64,6 +64,56 @@ tests:
     streaming: true
 
   - schema: traversal/v1
+    name: Nightly - current vs {peer} - live message
+    tier: nightly
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    expand: per_peer
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: live_message
+
+  - schema: traversal/v1
+    name: Nightly - current vs {peer} - user artifacts
+    tier: nightly
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    expand: per_peer
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: user_artifacts
+    streaming_variants: [false, true]
+
+  - schema: traversal/v1
+    name: Nightly - current vs {peer} - multi turn
+    tier: nightly
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    expand: per_peer
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: multi_turn
+    streaming: true
+
+  - schema: traversal/v1
+    name: Nightly - current vs {peer} - long poll
+    tier: nightly
+    min_protocol_version: "1.1"
+    roles:
+      sut: current
+      peers: all
+    expand: per_peer
+    topology: star
+    transports: [jsonrpc, grpc, http_json]
+    behavior: long_poll
+
+  - schema: traversal/v1
     name: Nightly - current vs {peer} - send message at 1.0
     tier: nightly
     min_protocol_version: "1.1"
