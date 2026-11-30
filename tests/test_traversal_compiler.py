@@ -487,6 +487,70 @@ class TestMultiTurn:
         assert build(agents, behavior='multi_turn') == build(agents, behavior='send_message')
 
 
+class TestLiveMessage:
+    """With ``live_message`` every call made at A2A 1.1 opens a live exchange
+    and sends two more messages on it. The called agent holds its task so the
+    exchange stays open, and over gRPC the call also sends a request that
+    names another task."""
+
+    AGENTS = TestWhatACallAt11Asks.AGENTS
+    RING = TestWhatACallAt11Asks.RING
+
+    def test_a_call_at_1_1_opens_an_exchange_and_its_callee_holds_the_task(self):
+        instruction, _ = build(table(**self.AGENTS), edges=self.RING, behavior='live_message')
+        assert {
+            hop: (
+                call.WhichOneof('behavior'),
+                call.live_message.follow_ups,
+                own_response(call).hold_task,
+            )
+            for hop, call in calls(instruction).items()
+        } == {
+            'current->a': ('send_message', 0, False),
+            'a->b': ('live_message', 2, True),
+            'b->current': ('send_message', 0, False),
+        }
+
+    def test_each_call_at_1_1_is_expected_to_report_both_answers(self):
+        _, tokens = build(table(a=V11, b=V11, c=V11), behavior='live_message')
+        end = tokens.index('traversal-completed:jsonrpc served:1.1')
+        assert sorted(tokens[end + 1:]) == ['live-echo:1'] * 6 + ['live-echo:2'] * 6
+
+    @pytest.mark.parametrize(('transport', 'foreign'), [
+        ('jsonrpc', False), ('http_json', False), ('grpc', True),
+    ])
+    def test_only_a_grpc_call_names_another_task(self, transport, foreign):
+        instruction, tokens = build(
+            table(a=V11, b=V11), behavior='live_message', protocols=[transport]
+        )
+        assert {
+            call.live_message.foreign_task_request for call in calls(instruction).values()
+        } == {foreign}
+        assert tokens.count('stream-error:') == (2 if foreign else 0)
+
+    def test_the_call_keeps_the_streaming_the_scenario_asked_for(self):
+        """A live exchange is a stream of its own, whatever `streaming` says."""
+        for streaming in (False, True):
+            instruction, _ = build(
+                table(a=V11, b=V11), behavior='live_message', streaming=streaming
+            )
+            assert {call.streaming for call in calls(instruction).values()} == {streaming}
+
+    def test_a_call_forced_to_1_0_is_send_message(self):
+        instruction, tokens = build(
+            table(a=V11, b=V11), behavior='live_message', hop_protocol_version='1.0'
+        )
+        assert {
+            (call.WhichOneof('behavior'), own_response(call).hold_task)
+            for call in calls(instruction).values()
+        } == {('send_message', False)}
+        assert not [t for t in tokens if t.startswith(('live-echo:', 'stream-error:'))]
+
+    def test_among_older_agents_it_is_send_message(self):
+        agents = table(a=V10, b=V10, c=V10)
+        assert build(agents, behavior='live_message') == build(agents, behavior='send_message')
+
+
 class TestForcingTheVersion:
     def test_a_call_made_by_an_agent_that_speaks_1_1_is_forced(self):
         agents = table(current=V10, python_v11=V11, go_v11=V11)
