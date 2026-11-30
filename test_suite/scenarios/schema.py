@@ -53,6 +53,7 @@ class Behavior(str, enum.Enum):
     PUSH_NOTIFICATION = 'push_notification'
     RESUBSCRIBE = 'resubscribe'
     RESUBSCRIBE_FROM_GENERATION = 'resubscribe_from_generation'
+    USER_ARTIFACTS = 'user_artifacts'
 
 
 class Expand(str, enum.Enum):
