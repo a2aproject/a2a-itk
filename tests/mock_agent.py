@@ -1841,6 +1841,8 @@ class MockAgent:
 
         The other agent holds its task open, and marks the end of its reply
         with `task-finished`. Once that has arrived the task is canceled.
+        The reply is every text the subscription carried up to the marker,
+        so one the agent sends in several events is read whole.
         """
         opening = self._rpc_stream(url, version, 'SendStreamingMessage', params)
         async with contextlib.aclosing(opening):
@@ -1848,13 +1850,15 @@ class MockAgent:
         if task is None:
             raise InstructionError('the stream did not open with the task')
 
+        said: list[str] = []
         subscribed = self._rpc_stream(url, version, 'SubscribeToTask', {'id': task['id']})
         async with contextlib.aclosing(subscribed):
             async for event in subscribed:
                 for text in _agent_texts(event):
                     if text.endswith(TASK_FINISHED):
                         await self._rpc(url, version, 'CancelTask', {'id': task['id']})
-                        return [text.removesuffix(f'\n{TASK_FINISHED}')]
+                        return [*said, text.removesuffix(f'\n{TASK_FINISHED}')]
+                    said.append(text)
         raise InstructionError(f'task {task["id"]} ended before it had finished its reply')
 
     async def _rpc(

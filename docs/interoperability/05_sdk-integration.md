@@ -34,8 +34,8 @@ The agent must bind its HTTP server (JSON-RPC and HTTP+JSON) to `--httpPort` and
 The `behavior` on a `CallAgent` changes how the call is made:
 
 - `send_message`: a plain send, streamed if `streaming` is set.
-- `push_notification{url}`: register a push notification config pointing at `url` on the outgoing message and, as a server, push every status update of the task to the config's URL with the config's token. Both ends matter: the agent is a push client on one hop and a push server on the next.
-- `resubscribe`: start a streaming send, read the task id from the first event, drop the connection, subscribe to the task again, collect the remaining events, then cancel the task. `hold_task` is set throughout so tasks stay open long enough to be resubscribed to.
+- `push_notification{url}`: register a push notification config on the outgoing message whose URL is `url` followed by `/notifications`, the path the harness's receiver accepts pushes on, and, as a server, push every status update of the task to the config's URL with the config's token. The token on a config the agent registers is its own to choose; the receiver does not check it. Both ends matter: the agent is a push client on one hop and a push server on the next.
+- `resubscribe`: start a streaming send, read the task id from the first event, drop the connection, subscribe to the task again, collect the remaining events, then cancel the task. `hold_task` is set throughout so tasks stay open long enough to be resubscribed to. The called agent ends its reply with a line `task-finished` because its task stays open: the remaining events are the ones up to and including that line, and the reply is their text without it.
 
 Trace tokens are just text the agent concatenates; it does not need to know what they mean.
 

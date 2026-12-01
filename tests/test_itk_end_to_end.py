@@ -132,6 +132,11 @@ def in_a_cluster(
     return run_virtual(go())
 
 
+#: The port `testlib` is given for its notification receiver. Only the
+#: cluster's network knows it.
+RECEIVER_PORT = 8999
+
+
 def traverse(
     behavior: str,
     *,
@@ -143,9 +148,11 @@ def traverse(
 ) -> bool:
     """One traversal through `testlib.execute_itk_test`. Did it pass?
 
-    The two things `testlib` reaches outside the process for are replaced:
-    its HTTP client is one on the cluster's network, and the notification
-    receiver it starts is the real application, served on that network.
+    What `testlib` reaches outside the process for is replaced: its HTTP
+    client is one on the cluster's network, the notification receiver it
+    starts is the real application, served on that network, and the port it
+    would bind for that receiver, and free again afterwards, is a made-up
+    one that nothing binds or frees.
     """
 
     async def scenario(cluster: _Cluster) -> bool:
@@ -160,6 +167,8 @@ def traverse(
         with (
             mock.patch.object(testlib, 'httpx', on_the_network),
             mock.patch.object(testlib, 'start_notification_server', start_receiver),
+            mock.patch.object(testlib, '_get_free_port', lambda: RECEIVER_PORT),
+            mock.patch.object(testlib, '_clean_ports', lambda *ports: None),
         ):
             results = await testlib.execute_itk_test(
                 sdks=list(cluster.agents),
@@ -241,6 +250,16 @@ class TestATraversalPasses:
     ])
     def test_over_every_edge_between_three_agents(self, behavior, streaming):
         assert traverse(behavior, streaming=streaming)
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_push_traversal_binds_no_port_and_frees_none(self, streaming):
+        """Nothing outside the process is touched: no socket is bound for the
+        receiver, and no command is run to free its port afterwards."""
+        with (
+            mock.patch('socket.socket.bind', side_effect=AssertionError('bound a socket')),
+            mock.patch('subprocess.run', side_effect=AssertionError('ran a command')),
+        ):
+            assert traverse('push_notification', streaming=streaming)
 
     def test_over_edges_a_scenario_names(self):
         assert traverse('send_message', edges=['0->1', '1->0', '0->2', '2->0'])
@@ -398,6 +417,38 @@ class TestAnInstruction:
             'SendStreamingMessage', 'SubscribeToTask', 'CancelTask',
         ]
         assert held['status']['state'] == 'TASK_STATE_CANCELED'
+
+    def test_a_held_reply_in_several_events_is_read_whole_when_subscribing_again(self):
+        """The text before the end mark counts too, however many events the
+        other agent sends it in."""
+        events = {
+            'SendStreamingMessage': [
+                {'task': {'id': 't1', 'status': {'state': 'TASK_STATE_SUBMITTED'}}},
+            ],
+            'SubscribeToTask': [
+                {'task': {'id': 't1', 'status': {'state': 'TASK_STATE_WORKING'}}},
+                {'statusUpdate': {'status': {'message': {'parts': [{'text': 'first line'}]}}}},
+                {'statusUpdate': {'status': {'message': {
+                    'parts': [{'text': f'second line\n{TASK_FINISHED}'}],
+                }}}},
+                {'statusUpdate': {'status': {'message': {'parts': [{'text': 'too late'}]}}}},
+            ],
+        }
+        agent = MockAgent(base_url='http://127.0.0.1:8001', versions=('1.0',))
+        sent: list[str] = []
+
+        async def stream(url, version, method, params):
+            for event in events[method]:
+                yield event
+
+        async def rpc(url, version, method, params):
+            sent.append(method)
+            return {}
+
+        agent._rpc_stream, agent._rpc = stream, rpc
+        said = run_virtual(agent._send_and_subscribe_again('http://x', '1.0', {}))
+        assert said == ['first line', 'second line']
+        assert sent == ['CancelTask']
 
     def test_a_call_with_push_notification_registers_a_config_on_the_called_agent(self):
         async def scenario(cluster: _Cluster) -> list[dict[str, Any]]:
