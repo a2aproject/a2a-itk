@@ -23,6 +23,10 @@ Usage::
     python -m test_suite.scenarios.build_request \\
         --scenarios scenarios.json --sut-sdk python --output run_request.json
 
+    python -m test_suite.scenarios.build_request \\
+        --scenarios pr.yaml --sut-sdk python \\
+        --sut-protocol-versions 1.1,1.0,0.3 --output run_request.json
+
     docker exec -i -w /app itk-service uv run python \\
         -m test_suite.scenarios.build_request \\
         --scenarios - --sut-sdk python --output - \\
@@ -39,8 +43,15 @@ from pathlib import Path
 import yaml
 
 
-def build(text: str, sut_sdk: str | None, label: str) -> dict:
+def build(
+    text: str,
+    sut_sdk: str | None,
+    label: str,
+    sut_protocol_versions: list[str] | None = None,
+) -> dict:
     """Wrap a scenario document as a ``/run`` request body.
+
+    ``sut_protocol_versions`` is sent only when given; the service checks it.
 
     Raises:
         SystemExit: The document is empty or unparseable. These are operator
@@ -69,6 +80,8 @@ def build(text: str, sut_sdk: str | None, label: str) -> dict:
     body: dict = {'tests': tests}
     if sut_sdk:
         body['sut_sdk'] = sut_sdk
+    if sut_protocol_versions:
+        body['sut_protocol_versions'] = sut_protocol_versions
     return body
 
 
@@ -81,9 +94,22 @@ def main(argv: list[str] | None = None) -> int:
         help="SDK under test, e.g. 'python'. Resolves test_when and "
              'include_own_lines; ignored by legacy scenarios.',
     )
+    parser.add_argument(
+        '--sut-protocol-versions',
+        help="A2A versions the SUT speaks, comma-separated, e.g. '1.1,1.0,0.3'. "
+             'Sent as sut_protocol_versions; left out when not given.',
+    )
     parser.add_argument('--output', required=True,
                         help="Destination, or '-' for stdout.")
     args = parser.parse_args(argv)
+    versions = None
+    if args.sut_protocol_versions is not None:
+        versions = [v.strip() for v in args.sut_protocol_versions.split(',')]
+        if not all(versions):
+            sys.exit(
+                f'--sut-protocol-versions: {args.sut_protocol_versions!r} is not '
+                'a comma-separated list of versions'
+            )
 
     if args.scenarios == '-':
         text, label = sys.stdin.read(), '<stdin>'
@@ -93,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.exit(f'Scenario file not found: {path}')
         text, label = path.read_text(encoding='utf-8'), str(path)
 
-    body = build(text, args.sut_sdk, label)
+    body = build(text, args.sut_sdk, label, versions)
     payload = json.dumps(body)
 
     if args.output == '-':
@@ -102,7 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.output).write_text(payload, encoding='utf-8')
         # Progress goes to stderr so it can't corrupt a '-' payload.
         print(f'{args.output}: {len(body["tests"])} scenario declaration(s)'
-              + (f", sut_sdk={body['sut_sdk']}" if 'sut_sdk' in body else ''),
+              + (f", sut_sdk={body['sut_sdk']}" if 'sut_sdk' in body else '')
+              + (f", sut_protocol_versions={','.join(versions)}" if versions else ''),
               file=sys.stderr)
     return 0
 

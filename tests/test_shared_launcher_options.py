@@ -333,3 +333,155 @@ class TestActsVersions:
         assert run.result.returncode == 0, run.result.stderr
         assert run.started
         assert run.requests == []
+
+
+# ---------------------------------------------------------------------------
+# The A2A versions a traversal run says the SDK speaks
+# ---------------------------------------------------------------------------
+
+#: The container runtime: `exec -i` runs the real `build_request` on the
+#: scenario it is piped, so the test sees the request body the driver posts.
+FAKE_RUNTIME = f'''\
+import os, subprocess, sys
+args = sys.argv[1:]
+with open(os.environ['RUNTIME_LOG'], 'a') as log:
+    log.write(args[0] + '\\n')
+if args[0] == 'exec' and '-i' in args and 'test_suite.scenarios.build_request' in args:
+    command = args[args.index('-m'):]
+    os.chdir({str(DRIVER.parents[1])!r})
+    sys.exit(subprocess.run([{sys.executable!r}, *command]).returncode)
+'''
+
+
+def run_traversal_driver(tmp_path, **settings):
+    """Run the driver on its traversal path. Returns the result and the body it posted."""
+    itk_dir = tmp_path / "sdk" / "itk"
+    itk_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime_log = tmp_path / "runtime.txt"
+
+    runtime = bin_dir / "fake-container"
+    runtime.write_text(f"#!{sys.executable}\n{FAKE_RUNTIME}")
+    curl = bin_dir / "curl"
+    curl.write_text(
+        "#!/bin/bash\n"
+        "while (($#)); do\n"
+        '  case "$1" in\n'
+        '    -o) printf "{}" > "$2"; shift ;;\n'
+        '    -d) cp "${2#@}" "$POSTED"; shift ;;\n'
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        "exit 0\n"
+    )
+    python = bin_dir / "python3"
+    python.write_text("#!/bin/bash\nexit 0\n")
+    for executable in (runtime, curl, python):
+        executable.chmod(0o755)
+
+    posted = tmp_path / "posted.json"
+    scenario = tmp_path / "scenario.yaml"
+    scenario.write_text("tests:\n  - {schema: traversal/v1, name: x}\n")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ITK_")}
+    env.update(
+        HOME=str(tmp_path / "home"),
+        PATH=f"{bin_dir}:{env['PATH']}",
+        RUNTIME_LOG=str(runtime_log),
+        POSTED=str(posted),
+        ITK_CONTAINER_RT=str(runtime),
+        ITK_SDK_NAME="python",
+        A2A_ITK_REVISION="test",
+        ITK_COPY_PROTO="0",
+        ITK_SKIP_BUILD="1",
+        SCENARIO_FILE=str(scenario),
+    )
+    env.update(settings)
+    result = subprocess.run(
+        ["bash", "-uc", 'source "$1"', "bash", str(DRIVER)],
+        cwd=itk_dir,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return SimpleNamespace(
+        result=result,
+        body=json.loads(posted.read_text()) if posted.exists() else None,
+        started=runtime_log.exists() and "run" in runtime_log.read_text().split(),
+    )
+
+
+class TestSutProtocolVersions:
+    def test_unset_the_request_is_what_it_was(self, tmp_path):
+        run = run_traversal_driver(tmp_path)
+        assert run.result.returncode == 0, run.result.stderr
+        assert run.body == {"tests": [{"schema": "traversal/v1", "name": "x"}], "sut_sdk": "python"}
+
+    def test_an_empty_value_is_unset(self, tmp_path):
+        run = run_traversal_driver(tmp_path, ITK_SUT_PROTOCOL_VERSIONS="")
+        assert run.result.returncode == 0, run.result.stderr
+        assert "sut_protocol_versions" not in run.body
+
+    @pytest.mark.parametrize(("versions", "sent"), [
+        ("1.1,1.0,0.3", ["1.1", "1.0", "0.3"]),
+        ("1.0", ["1.0"]),
+        ("1.10,0.3", ["1.10", "0.3"]),
+    ])
+    def test_set_it_is_sent_as_given(self, tmp_path, versions, sent):
+        run = run_traversal_driver(tmp_path, ITK_SUT_PROTOCOL_VERSIONS=versions)
+        assert run.result.returncode == 0, run.result.stderr
+        assert run.body["sut_protocol_versions"] == sent
+        assert run.body["sut_sdk"] == "python"
+
+    @pytest.mark.parametrize(("versions", "said"), [
+        ("1.1, 1.0", "is '1.1, 1.0'"),
+        ("1.1,", "is '1.1,'"),
+        ("v1.1", "is 'v1.1'"),
+        ("01.0", "is '01.0'"),
+        ("1.0,1.0", "lists 1.0 twice"),
+    ])
+    def test_a_list_that_is_wrong_stops_the_run_before_anything_starts(self, tmp_path, versions, said):
+        run = run_traversal_driver(tmp_path, ITK_SUT_PROTOCOL_VERSIONS=versions)
+        assert run.result.returncode == 1
+        assert f"Error: ITK_SUT_PROTOCOL_VERSIONS {said}" in run.result.stderr
+        assert not run.started
+        assert run.body is None
+
+    def test_an_acts_run_is_stopped_by_a_list_that_is_wrong(self, tmp_path):
+        run = run_acts_driver(tmp_path, ITK_SUT_PROTOCOL_VERSIONS="1.0,1.0")
+        assert run.result.returncode == 1
+        assert "Error: ITK_SUT_PROTOCOL_VERSIONS lists 1.0 twice" in run.result.stderr
+        assert not run.started
+
+    def test_an_acts_run_is_not_changed_by_a_list_that_is_right(self, tmp_path):
+        run = run_acts_driver(tmp_path, ITK_SUT_PROTOCOL_VERSIONS="1.1,1.0")
+        assert run.result.returncode == 0, run.result.stderr
+        assert [r.get("spec_version") for r in run.requests] == ["1.0", "1.0"]
+
+
+class TestBuildRequest:
+    """The request body, built from the command line as the driver calls it."""
+
+    @staticmethod
+    def build(tmp_path, *extra):
+        from test_suite.scenarios import build_request
+
+        scenario = tmp_path / "s.yaml"
+        scenario.write_text("tests:\n  - {name: x}\n")
+        out = tmp_path / "body.json"
+        build_request.main(["--scenarios", str(scenario), "--output", str(out), *extra])
+        return json.loads(out.read_text())
+
+    def test_without_the_flag_the_field_is_left_out(self, tmp_path):
+        assert "sut_protocol_versions" not in self.build(tmp_path, "--sut-sdk", "go")
+
+    def test_the_flag_is_split_on_commas_and_stripped(self, tmp_path):
+        body = self.build(tmp_path, "--sut-protocol-versions", " 1.1, 1.0 ")
+        assert body["sut_protocol_versions"] == ["1.1", "1.0"]
+
+    @pytest.mark.parametrize("value", ["", " ", "1.1,,1.0", "1.1,"])
+    def test_an_empty_entry_is_refused(self, tmp_path, value):
+        with pytest.raises(SystemExit, match="--sut-protocol-versions"):
+            self.build(tmp_path, "--sut-protocol-versions", value)
+
