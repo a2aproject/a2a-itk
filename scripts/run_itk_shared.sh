@@ -35,6 +35,12 @@ ITK_ACTS_TRANSPORTS="${ITK_ACTS_TRANSPORTS:-jsonrpc}"
 # history file each. An SDK lists 1.1 only once its agent serves it.
 ITK_ACTS_SPEC_VERSIONS="${ITK_ACTS_SPEC_VERSIONS:-1.0}"
 ITK_ACTS_LANGUAGE="${ITK_ACTS_LANGUAGE:-${ITK_SDK_NAME}}"
+# The A2A versions the SDK under test speaks, comma-separated, e.g.
+# 1.1,1.0,0.3. Sent with a traversal run as `sut_protocol_versions`: the
+# scenarios for a newer version run, and the SDK's agent card is checked for
+# each version listed. Unset, nothing is sent: the run assumes 1.0 and 0.3,
+# and does not read the card.
+ITK_SUT_PROTOCOL_VERSIONS="${ITK_SUT_PROTOCOL_VERSIONS:-}"
 ITK_MOUNT_ITK_DIR="${ITK_MOUNT_ITK_DIR:-1}"
 ITK_SELINUX_MOUNT_LABEL="${ITK_SELINUX_MOUNT_LABEL:-0}"
 ITK_REMOVE_IMAGE="${ITK_REMOVE_IMAGE:-0}"
@@ -82,6 +88,23 @@ if [ "${ITK_ACTS_RUN}" = "1" ] || [ "${ITK_ACTS_RUN^^}" = "TRUE" ]; then
       exit 1
     fi
     ACTS_SEEN[$ACTS_SPEC_VERSION]=1
+  done
+fi
+
+# The same check for the versions a traversal run says the SDK speaks.
+if [ -n "$ITK_SUT_PROTOCOL_VERSIONS" ]; then
+  SUT_VERSION='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+  if ! [[ "$ITK_SUT_PROTOCOL_VERSIONS" =~ ^${SUT_VERSION}(,${SUT_VERSION})*$ ]]; then
+    echo "Error: ITK_SUT_PROTOCOL_VERSIONS is '${ITK_SUT_PROTOCOL_VERSIONS}', which is not a comma-separated list of Major.Minor versions such as 1.1,1.0,0.3" >&2
+    exit 1
+  fi
+  declare -A SUT_SEEN=()
+  for SUT_PROTOCOL_VERSION in ${ITK_SUT_PROTOCOL_VERSIONS//,/ }; do
+    if [ -n "${SUT_SEEN[$SUT_PROTOCOL_VERSION]:-}" ]; then
+      echo "Error: ITK_SUT_PROTOCOL_VERSIONS lists ${SUT_PROTOCOL_VERSION} twice" >&2
+      exit 1
+    fi
+    SUT_SEEN[$SUT_PROTOCOL_VERSION]=1
   done
 fi
 
@@ -231,12 +254,16 @@ echo "ITK Service is up! Sending compatibility test request using $SCENARIO_FILE
 # it. A legacy scenarios.json passes through unchanged. `sut_sdk` tells the
 # service which SDK is under test, so scenarios gated on `test_when` and the
 # `include_own_lines` peers resolve for the right one — without it a shared
-# set would quietly run a different mix of peers.
+# set would quietly run a different mix of peers. `sut_protocol_versions` is
+# sent only when ITK_SUT_PROTOCOL_VERSIONS is set.
 # (Under test_suite/, not scripts/ — .dockerignore keeps scripts/ out of the
 # image.)
+BUILD_REQUEST_ARGS=(--scenarios - --sut-sdk "$ITK_MATRIX_SDK" --output -)
+if [ -n "$ITK_SUT_PROTOCOL_VERSIONS" ]; then
+  BUILD_REQUEST_ARGS+=(--sut-protocol-versions "$ITK_SUT_PROTOCOL_VERSIONS")
+fi
 $CONTAINER_RT exec -i -w /app itk-service \
-  uv run python -m test_suite.scenarios.build_request \
-    --scenarios - --sut-sdk "$ITK_MATRIX_SDK" --output - \
+  uv run python -m test_suite.scenarios.build_request "${BUILD_REQUEST_ARGS[@]}" \
   < "$SCENARIO_FILE" > run_request.json
 BUILD_REQUEST_STATUS=$?
 
