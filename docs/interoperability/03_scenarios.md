@@ -96,12 +96,12 @@ What the SUT speaks comes from the run's `sut_protocol_versions` (1.0 and 0.3 wh
 
 | File | Tier | Shape |
 | --- | --- | --- |
-| [`scenarios/traversal/pr.yaml`](../../scenarios/traversal/pr.yaml) | pr | Star of the SUT against `python_v10`, `python_v03`, `go_v10`, `go_v03` plus the SUT's own lines. Three declarations: send message (both streaming variants), push notification, resubscribe. Every transport |
-| [`scenarios/traversal/nightly.yaml`](../../scenarios/traversal/nightly.yaml) | nightly | The SUT against every peer in the matrix, one pair per scenario (`peers: all`, `expand: per_peer`). Same three behaviors. For a SUT that speaks A2A 1.1 also: `resubscribe_from_generation` and `send_message` forced to 1.0 against every peer that speaks 1.1, and two relay chains, `python_v03 -> current -> go_v10` and `ts_v03 -> current -> python_v10`, with and without streaming. These resolve to nothing for a SUT that speaks only 1.0 |
+| [`scenarios/traversal/pr.yaml`](../../scenarios/traversal/pr.yaml) | pr | Star of the SUT against `python_v10`, `python_v03`, `go_v10`, `go_v03` plus the SUT's own lines. Three declarations: send message (both streaming variants), push notification, resubscribe. Every transport. For a SUT that speaks A2A 1.1 also one star for each behavior 1.1 adds, against every peer that speaks 1.1: `resubscribe_from_generation`, `live_message`, `user_artifacts` (both streaming variants), `multi_turn` and `long_poll`. These resolve to nothing for a SUT that speaks only 1.0, or when no line in the matrix speaks 1.1 |
+| [`scenarios/traversal/nightly.yaml`](../../scenarios/traversal/nightly.yaml) | nightly | The SUT against every peer in the matrix, one pair per scenario (`peers: all`, `expand: per_peer`). Same three behaviors. For a SUT that speaks A2A 1.1 also: `resubscribe_from_generation`, `live_message`, `user_artifacts` (both streaming variants), `multi_turn`, `long_poll` and `send_message` forced to 1.0 against every peer that speaks 1.1, and two relay chains, `python_v03 -> current -> go_v10` and `ts_v03 -> current -> python_v10`, with and without streaming. These resolve to nothing for a SUT that speaks only 1.0 |
 | [`scenarios/traversal/smoke.yaml`](../../scenarios/traversal/smoke.yaml) | - | Peer-only Python <-> Go. The default for `run_tests.py`; runs with nothing but this repo checked out |
 | [`scenarios/smoke.json`](../../scenarios/smoke.json) | - | The legacy twin of `smoke.yaml`, kept so the two formats stay provably equivalent |
 
-The PR set names its peers explicitly rather than using `all` because a nine-agent star per scenario has not been costed for the PR tier. The nightly already runs the full matrix.
+The PR set names its peers explicitly rather than using `all` because a nine-agent star per scenario has not been costed for the PR tier. The nightly already runs the full matrix. The A2A 1.1 stars use `all` with `min_protocol_version: "1.1"`, which keeps only the lines that speak 1.1: one agent for each such line in `matrix.yaml`. That is the number to cost as SDKs add their 1.1 lines.
 
 ## `matrix.yaml`
 
