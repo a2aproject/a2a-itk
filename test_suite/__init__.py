@@ -13,8 +13,32 @@ _END_OF_TRAVERSAL_TOKEN = 'traversal-completed'  # noqa: S105
 # 1.1, so on a call made at an older version the two are the same.
 _RESUBSCRIBE = ('resubscribe', 'resubscribe_from_generation')
 
+#: Behaviors that only a call made at A2A 1.1 or later can carry out. On an
+#: older call they are `send_message`.
+_SINCE_1_1 = ('user_artifacts', 'long_poll')
+
 #: What the called agent says when it has received a client-written artifact.
 _ARTIFACT_RECEIVED_TOKEN = 'artifact-received'  # noqa: S105
+
+#: What a calling agent says when its long poll has seen the task finish,
+#: followed by the generation it saw last. The generation is the called
+#: agent's to assign, so the harness expects the prefix and a number.
+_LONG_POLL_TOKEN = 'long-poll:'  # noqa: S105
+
+#: How long a called agent keeps its task in WORKING after carrying out the
+#: instruction, so that a long poll has something to wait for. The holds of
+#: a traversal add up, one per hop, within the scenario's deadline.
+_LONG_POLL_HOLD_MS = 200
+
+
+def _own_response(instruction: instruction_pb2.Instruction) -> instruction_pb2.ReturnResponse:
+    """The reply an agent gives itself in an instruction the compiler built.
+
+    Either the instruction is that reply, or its first step is.
+    """
+    if instruction.WhichOneof('step') == 'return_response':
+        return instruction.return_response
+    return instruction.steps.instructions[0].return_response
 
 
 def _speaks_1_1(agents: AgentTable, agent_id: str) -> bool:
@@ -245,10 +269,10 @@ def _traversal_to_instruction(  # noqa: PLR0913
             if since_1_1(version):
                 call_step.call_agent.push_notification.protocol_version = version
         elif behavior == 'send_message' or (
-            behavior == 'user_artifacts' and not since_1_1(version)
+            behavior in _SINCE_1_1 and not since_1_1(version)
         ):
-            # Client-written artifacts are A2A 1.1. A call made at an older
-            # version sends the message alone.
+            # Client-written artifacts and long polls are A2A 1.1. A call
+            # made at an older version sends the message alone.
             call_step.call_agent.send_message.CopyFrom(
                 instruction_pb2.SendMessageBehavior()
             )
@@ -256,6 +280,14 @@ def _traversal_to_instruction(  # noqa: PLR0913
             text = f'{u}->{v}/{transport}'
             call_step.call_agent.user_artifacts.text = text
             behavior_tokens.append(f'{_ARTIFACT_RECEIVED_TOKEN}:{text}')
+        elif behavior == 'long_poll':
+            # A call made at 1.1 polls the task it starts. The called agent
+            # holds that task so the poll has to wait. The call itself is
+            # unary: it sends with `returnImmediately`, which a stream ignores.
+            call_step.call_agent.long_poll.CopyFrom(instruction_pb2.LongPollBehavior())
+            call_step.call_agent.streaming = False
+            _own_response(call_step.call_agent.instruction).hold_ms = _LONG_POLL_HOLD_MS
+            behavior_tokens.append(_LONG_POLL_TOKEN)
         elif behavior in _RESUBSCRIBE:
             call_step.call_agent.resubscribe.CopyFrom(
                 instruction_pb2.ResubscribeBehavior()
@@ -296,8 +328,11 @@ def create_test_suite(  # noqa: PLR0913
     the second subscription from the last generation the caller saw. With
     ``user_artifacts`` it sends one client-written artifact, whose text names
     the hop, and the called agent is expected to say
-    ``artifact-received:<text>``. A call made at an older version is a plain
-    send.
+    ``artifact-received:<text>``. With ``long_poll`` it sends with
+    ``returnImmediately`` and polls the task until it finishes, the called
+    agent holds the task in WORKING first, and the calling agent is expected
+    to say ``long-poll:<generation>``. With either, a call made at an older
+    version is a plain send.
 
     Args:
         sdks: Agent identifiers taking part, traversal start first.
@@ -309,7 +344,8 @@ def create_test_suite(  # noqa: PLR0913
         streaming: Whether hops stream.
         behavior: What each hop asks the next agent to do: ``send_message``,
             ``push_notification``, ``resubscribe``,
-            ``resubscribe_from_generation`` or ``user_artifacts``.
+            ``resubscribe_from_generation``, ``user_artifacts`` or
+            ``long_poll``.
         notification_server_url: Where push notifications are POSTed.
         hop_protocol_version: The A2A version every call is made at, for the
             agents that speak A2A 1.1. ``None`` leaves each call to the
