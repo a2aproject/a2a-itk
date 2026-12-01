@@ -1038,6 +1038,22 @@ class TestATraversalThatDidNotWorkFails:
         assert not traverse('push_notification', customize=break_one)
         assert 'Missing intermediate states' in caplog.text
 
+    @pytest.mark.parametrize('silent', [('python_v10',), ('ts_v10',), ('python_v10', 'ts_v10')])
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_relay_agent_that_pushes_nothing(self, silent, streaming, caplog):
+        """Every hop is checked. The entry agent's last push holds every later
+        hop's reply as well, and does not stand in for an agent that pushed
+        nothing."""
+        def break_some(agents: dict[str, MockAgent]) -> None:
+            async def into_the_void(*_delivery: Any) -> None:
+                pass
+
+            for name in silent:
+                agents[name]._push_sender = into_the_void
+
+        assert not traverse('push_notification', streaming=streaming, customize=break_some)
+        assert 'Missing intermediate states' in caplog.text
+
     def test_an_agent_that_never_finishes_its_reply(self, caplog):
         """The agent that called it waits, and the traversal runs out of time."""
         def break_one(agents: dict[str, MockAgent]) -> None:

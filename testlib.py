@@ -255,10 +255,15 @@ def _read_v03_notif(event: dict) -> list[str]:
 
 async def read_push_notifications(
     notification_server_url: str,
-) -> list[str]:
-    """Reads all push notifications from the mock notification server."""
+) -> dict[str, list[str]]:
+    """The agent text of every push notification the receiver got, by task.
+
+    One entry for each task that was pushed a notification with agent text,
+    in the order the receiver got its first one; each holds the text of its
+    notifications in the order they arrived.
+    """
     url = f'{notification_server_url}/notifications'
-    responses = []
+    by_task: dict[str, list[str]] = {}
 
     async with httpx.AsyncClient() as client:
         try:
@@ -271,11 +276,48 @@ async def read_push_notifications(
                     texts = _read_v10_notif(event)
                     if not texts:
                         texts = _read_v03_notif(event)
-                    responses.extend(texts)
+                    if texts:
+                        by_task.setdefault(notif.get('task_id') or '', []).append(
+                            '\n'.join(texts)
+                        )
         except Exception as e:
             logger.debug('Error reading notifications: %s', e)
 
-    return responses
+    return by_task
+
+
+def _match_states(slots: list[list[str]], by_task: dict[str, list[str]]) -> list[str]:
+    """The states no task's notifications account for, one task per slot.
+
+    Every hop of a traversal is a task of its own, and each pushes the reply
+    of its hop: the state of the chain from that hop on. A slot is a state,
+    or several that one task says together, and a task fills it when it said
+    each of them in one of its notifications. No task fills two slots, so
+    the push of the entry agent, which holds every later state as well, does
+    not stand in for the hops that pushed nothing.
+    """
+    # A notification with no task id, from a receiver that records none,
+    # is read as one task's.
+    tasks = list(by_task)
+    fills = {
+        i: [
+            t for t, task in enumerate(tasks)
+            if all(any(_said(state, n) for n in by_task[task]) for state in slot)
+        ]
+        for i, slot in enumerate(slots)
+    }
+    holder: dict[int, int] = {}
+
+    def assign(i: int, tried: set[int]) -> bool:
+        for t in fills[i]:
+            if t not in tried:
+                tried.add(t)
+                if t not in holder or assign(holder[t], tried):
+                    holder[t] = i
+                    return True
+        return False
+
+    return [state for i, slot in enumerate(slots) if not assign(i, set()) for state in slot]
 
 
 #: What follows a token that ends in `:`, which stands for a value the
@@ -350,13 +392,16 @@ def _verify_send_message(
 
 
 async def _verify_push_notification(
-    notification_texts: list[str],
+    notification_texts: dict[str, list[str]],
     expected_end_tokens: list[str],
     label: str,
 ) -> bool:
-    full_response = ''.join(notification_texts)
+    full_response = ''.join(t for texts in notification_texts.values() for t in texts)
 
-    # Verify intermediate states to ensure every hop pushed
+    # Verify intermediate states to ensure every hop pushed: each state has
+    # to come from a task of its own. The outermost states of the chains are
+    # the exception: the chains of a scenario go out in one request, so the
+    # entry agent's one task says them all, and they are one slot.
     # Split expected_end_tokens into chains by terminal token
     chains = []
     current_chain = []
@@ -369,23 +414,25 @@ async def _verify_push_notification(
         chains.append(current_chain)
 
     expected_states = []
+    entry_states = []
     for chain in chains:
         if not chain:
             continue
         terminal_token = chain[-1]
-        expected_states.append(terminal_token)
+        states = [terminal_token]
         current_state = terminal_token
         for token in chain[:-1]:
             current_state = f'{token}\n{current_state}'
-            expected_states.append(current_state)
+            states.append(current_state)
+        if len(states) > 1:
+            entry_states.append(states.pop())
+        expected_states += states
 
-    logger.info('Expected intermediate states: %s', expected_states)
+    logger.info('Expected intermediate states: %s', [*expected_states, *entry_states])
 
-    remaining_states = list(expected_states)
-    for text in notification_texts:
-        for state in list(remaining_states):
-            if _said(state, text):
-                remaining_states.remove(state)
+    slots = [entry_states] if entry_states else []
+    slots += [[state] for state in expected_states]
+    remaining_states = _match_states(slots, notification_texts)
 
     if remaining_states:
         logger.error(
