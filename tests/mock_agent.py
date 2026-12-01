@@ -159,6 +159,14 @@ LONG_POLL = 'long-poll'
 #: refused, as it should have been.
 GENERATION_MISMATCH_OK = 'generation-mismatch:ok'
 
+#: What an agent says for the n-th message after the one that opened a live
+#: exchange, followed by `:` and n.
+LIVE_ECHO = 'live-echo'
+
+#: What an agent says for a request on a live exchange that was refused,
+#: followed by `:` and the code of the `StreamError`.
+STREAM_ERROR = 'stream-error'
+
 #: Media types a message part may declare.
 INPUT_MODES = ('text/plain', 'application/json', INSTRUCTION_MEDIA_TYPE)
 
@@ -1785,6 +1793,24 @@ class MockAgent:
         self, record: _Record, request: pb.SendMessageRequest
     ) -> None:
         self._set_status(record, pb.TASK_STATE_WORKING)
+        echoes: list[asyncio.Task[None]] = []
+        try:
+            await self._carry_out_and_reply(record, request, echoes)
+        finally:
+            for echo in echoes:
+                echo.cancel()
+
+    async def _carry_out_and_reply(
+        self,
+        record: _Record,
+        request: pb.SendMessageRequest,
+        echoes: list[asyncio.Task[None]],
+    ) -> None:
+        """Carry out the instruction the request carries, and reply.
+
+        The task that answers later messages is added to ``echoes``, so the
+        caller cancels it however this ends, a cancel of the task included.
+        """
         try:
             instruction = instruction_pb2.Instruction.FromString(
                 _instruction_in(request.message)
@@ -1794,6 +1820,9 @@ class MockAgent:
                 self._set_status(record, pb.TASK_STATE_INPUT_REQUIRED)
                 await self._next_request(record)
                 self._set_status(record, pb.TASK_STATE_WORKING)
+            # Any message after that, such as one sent on a live exchange,
+            # is answered while the instruction is carried out and after.
+            echoes.append(asyncio.create_task(self._echo(record)))
             major, minor = record.version
             said = await self._carry_out(instruction, f'{major}.{minor}')
             # A client-written artifact sent with the instruction is
@@ -1822,6 +1851,14 @@ class MockAgent:
             self._set_status(record, pb.TASK_STATE_COMPLETED, reply)
         else:
             self._set_status(record, pb.TASK_STATE_COMPLETED, reply)
+
+    async def _echo(self, record: _Record) -> None:
+        """Answer the n-th message the task is sent from now with `live-echo:<n>`."""
+        answered = 0
+        while True:
+            await self._next_request(record)
+            answered += 1
+            self._set_status(record, pb.TASK_STATE_WORKING, f'{LIVE_ECHO}:{answered}')
 
     async def _carry_out(
         self, instruction: instruction_pb2.Instruction, served: str
@@ -1865,6 +1902,7 @@ class MockAgent:
             'user_artifacts',
             'long_poll',
             'multi_turn',
+            'live_message',
         )
         if behavior not in implemented:
             raise InstructionError(f'this agent does not implement {behavior}')
@@ -1906,6 +1944,14 @@ class MockAgent:
         if behavior == 'multi_turn':
             return await self._send_and_answer(
                 url, version, params, stale_attempt=call.multi_turn.stale_attempt
+            )
+        if behavior == 'live_message':
+            if call.live_message.foreign_task_request:
+                # The harness asks for it on gRPC only, which this agent
+                # does not call over.
+                raise InstructionError('this agent sends no request for another task')
+            return await self._live_exchange(
+                url, version, params, follow_ups=call.live_message.follow_ups
             )
         if not call.streaming:
             return _agent_texts(await self._rpc(url, version, 'SendMessage', params))
@@ -1995,6 +2041,58 @@ class MockAgent:
             )
         raise InstructionError(
             f'task {task["id"]} did not finish within {self.long_polls} long polls'
+        )
+
+    async def _live_exchange(
+        self, url: str, version: str, params: dict[str, Any], *, follow_ups: int
+    ) -> list[str]:
+        """Open a live exchange, send ``follow_ups`` more messages on it, and
+        read the downlink until every answer and the reply have arrived.
+
+        The other agent holds its task open and marks the end of its reply
+        with `task-finished`; the task is then canceled. The reply is the
+        other agent's reply, then each answer in the order it arrived, and
+        `stream-error:<code>` for each request it refused.
+        """
+        downlink = self._rpc_stream(url, version, 'SendLiveMessage', {'sendMessage': params})
+        reply: str | None = None
+        answers: list[str] = []
+        echoes = 0
+        task_id = None
+        async with contextlib.aclosing(downlink):
+            async for event in downlink:
+                if task_id is None:
+                    task_id = (event.get('task') or {}).get('id')
+                    if task_id is None:
+                        raise InstructionError('the live exchange did not open with the task')
+                    for n in range(1, follow_ups + 1):
+                        later = pb.SendMessageRequest()
+                        later.message.message_id = str(uuid.uuid4())
+                        later.message.task_id = task_id
+                        later.message.role = pb.ROLE_USER
+                        later.message.parts.append(_text_part(f'follow-up {n}'))
+                        await self._rpc(
+                            url, version, 'SendLiveMessage',
+                            {'sendMessage': MessageToDict(later)},
+                        )
+                    continue
+                if 'error' in event:
+                    answers.append(f'{STREAM_ERROR}:{event["error"]["code"]}')
+                for text in _agent_texts(event):
+                    if text.endswith(TASK_FINISHED):
+                        reply = text.removesuffix(f'\n{TASK_FINISHED}')
+                    elif text.startswith(f'{LIVE_ECHO}:'):
+                        answers.append(text)
+                        echoes += 1
+                state = (event.get('statusUpdate') or {}).get('status', {}).get('state')
+                if state in _TERMINAL_NAMES:
+                    break
+                if reply is not None and echoes >= follow_ups:
+                    await self._rpc(url, version, 'CancelTask', {'id': task_id})
+                    return [reply, *answers]
+        raise InstructionError(
+            f'the live exchange of task {task_id} ended before the reply and '
+            f'{follow_ups} answers had arrived; it had {answers}'
         )
 
     async def _send_and_answer(
@@ -2119,9 +2217,11 @@ __all__ = [
     'ARTIFACT_RECEIVED',
     'CARD_PATH',
     'GENERATION_MISMATCH_OK',
-    'LONG_POLL',
     'INSUFFICIENT_TOKEN',
     'JSONRPC_PATH',
+    'LIVE_ECHO',
+    'LONG_POLL',
+    'STREAM_ERROR',
     'VALID_TOKEN',
     'AgentError',
     'MockAgent',
