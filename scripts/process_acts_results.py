@@ -5,8 +5,8 @@ The ACTS counterpart of :mod:`scripts.process_results`: takes the §13 report
 from each binding, fetches the rolling history from the ``nightly-metrics``
 release asset, appends one run entry and writes the updated file back for the
 workflow to re-upload. Same shape and the same refusal to publish an empty run
-— a dashboard reading both should not have to learn two idioms — over a
-shorter window, for the reason `DEFAULT_HISTORY_LIMIT` gives below.
+— a dashboard reading both should not have to learn two idioms — over the
+same seven-run window, for the reason `DEFAULT_HISTORY_LIMIT` gives below.
 
 **A history entry is a tally, not a copy of the report.** Each test
 contributes `{id, level, result}` and nothing else. Failure messages, step
@@ -41,12 +41,12 @@ import urllib.error
 import urllib.request
 
 
-#: Runs kept in the rolling asset. Shorter than ITK's 50 on purpose: an ACTS
-#: entry covers every binding and carries each test's failure detail, so it is
-#: an order of magnitude bigger than a traversal entry. Seven keeps the asset
-#: a browser fetches on every dashboard load to a few hundred KB, and a week
-#: is the window anyone actually reads — "did last night regress" needs
-#: yesterday, not last quarter. Raise it with `ACTS_HISTORY_LIMIT`.
+#: Runs kept in the rolling asset. An ACTS entry covers every binding and
+#: carries each test's failure detail, so it is an order of magnitude bigger
+#: than a traversal entry. Seven keeps the asset a browser fetches on every
+#: dashboard load to a few hundred KB, and a week is the window anyone
+#: actually reads — "did last night regress" needs yesterday, not last
+#: quarter. Raise it with `ACTS_HISTORY_LIMIT`.
 DEFAULT_HISTORY_LIMIT = 7
 HTTP_STATUS_NOT_FOUND = 404
 
