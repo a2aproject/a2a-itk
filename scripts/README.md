@@ -44,7 +44,8 @@ sources the script as its last statement.
 | `ITK_ACTS_TRANSPORTS` | `jsonrpc` | Comma-separated bindings to run ACTS over, e.g. `jsonrpc,grpc,rest` |
 | `ITK_ACTS_SPEC_VERSIONS` | `1.0` | Comma-separated A2A versions to run ACTS at, e.g. `1.0,1.1`. Each runs every binding and has a history file of its own |
 | `ITK_ACTS_LANGUAGE` | `$ITK_SDK_NAME` | Language string for the report's `sdk-info` (spec §13.1) |
-| `ACTS_HISTORY_LIMIT` | `7` | Runs kept in the rolling ACTS history. Lower than ITK's 50 — an ACTS entry is far larger |
+| `ITK_HISTORY_LIMIT` | `7` | Runs kept in the rolling traversal history (`itk_<sdk>.json`) |
+| `ACTS_HISTORY_LIMIT` | `7` | Runs kept in the rolling ACTS history |
 
 ### ACTS conformance runs
 
@@ -104,12 +105,12 @@ Measured against the real corpus, three bindings per run:
 | + name and duration | 80 KB | 560 KB |
 | + full per-step breakdown | 145 KB | 1.0 MB |
 
-The window is **7 runs**, not ITK's 50. An ACTS entry covers every binding and
-carries each test's failure detail, so it is an order of magnitude larger than
-a traversal entry — and a week is the window anyone reads, since "did last
-night regress" needs yesterday, not last quarter. Raise `ACTS_HISTORY_LIMIT`
-with the table above in mind: the asset is fetched by a browser on every
-dashboard load.
+The window is **7 runs**, as for the traversal history. An ACTS entry covers
+every binding and carries each test's failure detail, so it is an order of
+magnitude larger than a traversal entry — and a week is the window anyone
+reads, since "did last night regress" needs yesterday, not last quarter.
+Raise `ACTS_HISTORY_LIMIT` with the table above in mind: the asset is fetched
+by a browser on every dashboard load.
 
 ```bash
 ITK_ACTS_RUN=1 ITK_ACTS_TRANSPORTS=jsonrpc,grpc,rest ./itk/run_itk.sh

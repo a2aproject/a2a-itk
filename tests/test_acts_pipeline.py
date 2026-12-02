@@ -330,8 +330,9 @@ class TestProcessing:
         assert history[0] == {'timestamp': 'old'}
 
     def test_the_default_window_is_a_week(self):
-        """Deliberately shorter than ITK's 50: an ACTS entry covers every
-        binding and carries failure detail, so it is far larger."""
+        """A week of nightlies, the same as the traversal history. An ACTS
+        entry covers every binding and carries failure detail, so it is far
+        larger than a traversal one."""
         assert DEFAULT_HISTORY_LIMIT == 7
 
     def test_the_window_prunes_at_the_default(self, tmp_path):
