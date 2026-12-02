@@ -18,7 +18,9 @@ import urllib.request
 
 # --- CONSTANTS ---
 RESULTS_FILE = 'raw_results.json'
-DEFAULT_HISTORY_LIMIT = 50
+#: Runs kept in the rolling asset, the same week as the ACTS history. Raise
+#: it with `ITK_HISTORY_LIMIT`.
+DEFAULT_HISTORY_LIMIT = 7
 
 HTTP_STATUS_OK = 200
 HTTP_STATUS_NOT_FOUND = 404
