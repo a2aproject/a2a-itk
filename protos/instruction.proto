@@ -20,7 +20,9 @@ message PushNotificationBehavior {
   string protocol_version = 2;
 }
 message ResubscribeBehavior {
-  // whether to subscribe again from the last generation seen
+  // whether to subscribe again from the last generation seen; the generation
+  // is a hint, so the caller accepts a stream that continues from it or one
+  // that starts with the task
   bool from_last_seen_generation = 1;
 }
 
