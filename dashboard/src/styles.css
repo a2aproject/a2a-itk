@@ -503,7 +503,7 @@ a:hover {
   /* A scroll container genuinely paints nothing outside its box, but without
      this the clipped-away runs still count towards the document's scrollable
      area — vertically when stacked, and horizontally once the mobile strip
-     makes the list 50 chips wide. */
+     makes the list wider than the screen. */
   contain: paint;
 }
 
@@ -1446,9 +1446,9 @@ a:hover {
 /* Placed after the .history, .matrix and .chip base rules on purpose: a media
    query adds no specificity, so an earlier block would lose to them. */
 @media (max-width: 900px) {
-  /* Stacked, the run history would put 50 rows between the tabs and the first
-     result. Turn it into a horizontal strip instead: same list, ~90px tall,
-     so the summary lands in the opening screenful. */
+  /* Stacked, the run history would put a row per run between the tabs and the
+     first result. Turn it into a horizontal strip instead: same list, ~90px
+     tall, so the summary lands in the opening screenful. */
   .history {
     position: static;
     max-height: none;
