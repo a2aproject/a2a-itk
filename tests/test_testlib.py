@@ -54,17 +54,14 @@ class TestExtractTaskIdV10:
         ({'artifactUpdate': {'taskId': 't4', 'artifact': {'artifactId': 'a'}}}, 't4'),
         # From A2A 1.1: a client message added to the task.
         ({'messageUpdate': {'taskId': 't3', 'message': {'messageId': 'm'}}}, 't3'),
+        ({'message': {'messageId': 'm', 'taskId': 't5'}}, 't5'),
     ])
     def test_the_kinds_it_stores(self, payload, task_id):
         assert _extract_task_id_v1(payload) == task_id
 
-    def test_the_kind_it_does_not_store_yet(self):
-        """A2A delivers a message as well. The conformance test of the payload
-        format does not accept one, so that test has to change first."""
-        assert _extract_task_id_v1({'message': {'messageId': 'm', 'taskId': 't1'}}) is None
-
     @pytest.mark.parametrize('payload', [
         {'statusUpdate': {'status': {}}},
+        {'message': {'messageId': 'm'}},
         {'statusUpdate': 'not an object'},
         {'messageUpdate': {'taskId': 123}},
         {'statusUpdate': {'taskId': ['t1']}},
@@ -76,54 +73,104 @@ class TestExtractTaskIdV10:
         be read back under it."""
         assert _extract_task_id_v1(payload) is None
 
-    def test_a_delivery_that_names_no_task_is_refused(self):
+    @pytest.mark.parametrize('payload', [
+        {'statusUpdate': {'taskId': ['t1']}},
+        {'message': {'messageId': 'm', 'role': 'ROLE_AGENT'}},
+    ])
+    def test_a_delivery_that_names_no_task_is_refused(self, payload):
         async def deliver() -> int:
             client = httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=create_notifications_app()),
                 base_url='http://receiver.test',
             )
-            posted = await client.post(
-                '/notifications', json={'statusUpdate': {'taskId': ['t1']}}
-            )
+            posted = await client.post('/notifications', json=payload)
             await client.aclose()
             return posted.status_code
 
         assert asyncio.run(deliver()) == 400
+
+    def test_the_first_member_decides_a_payload_with_several(self):
+        """A payload has one member. Given more, the receiver reads the first
+        in its own order, so an empty `task` hides a usable status update."""
+        assert _extract_task_id_v1({
+            'statusUpdate': {'taskId': 't2'}, 'message': {'taskId': 't5'},
+        }) == 't2'
+        assert _extract_task_id_v1({'task': {}, 'statusUpdate': {'taskId': 't2'}}) is None
+
+    @staticmethod
+    def stored(*payloads: dict, task_id: str = 't3') -> list[dict]:
+        """What the receiver keeps under ``task_id`` once ``payloads`` are delivered."""
+
+        async def deliver() -> list[dict]:
+            client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_notifications_app()),
+                base_url='http://receiver.test',
+            )
+            for payload in payloads:
+                posted = await client.post('/notifications', json=payload)
+                assert posted.status_code == 200
+            stored = await client.get(f'/{task_id}/notifications')
+            await client.aclose()
+            return stored.json()['notifications']
+
+        return asyncio.run(deliver())
 
     @pytest.mark.parametrize('payload', [
         # So a test can see one that should not have been delivered.
         {'messageUpdate': {'taskId': 't3', 'message': {'messageId': 'm'}}},
         # So a test can assert on what an agent delivers for an artifact.
         {'artifactUpdate': {'taskId': 't3', 'artifact': {'artifactId': 'a'}}},
+        # A2A delivers a message as well, and a test sees it as delivered.
+        {'message': {'messageId': 'm', 'taskId': 't3', 'role': 'ROLE_AGENT'}},
     ])
     def test_a_stored_kind_is_kept_under_its_task(self, payload):
-        async def deliver() -> list[dict]:
-            client = httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=create_notifications_app()),
-                base_url='http://receiver.test',
-            )
-            posted = await client.post('/notifications', json=payload)
-            assert posted.status_code == 200
-            stored = await client.get('/t3/notifications')
-            await client.aclose()
-            return stored.json()['notifications']
+        assert [n['event'] for n in self.stored(payload)] == [payload]
 
-        stored = asyncio.run(deliver())
-        assert [n['event'] for n in stored] == [payload]
+    @pytest.mark.parametrize(('payload', 'kind', 'generation'), [
+        ({'task': {'id': 't3', 'generation': '7'}}, 'task', 7),
+        ({'statusUpdate': {'taskId': 't3', 'generation': '8'}}, 'statusUpdate', 8),
+        ({'artifactUpdate': {'taskId': 't3', 'generation': 9}}, 'artifactUpdate', 9),
+        ({'messageUpdate': {'taskId': 't3', 'generation': '10'}}, 'messageUpdate', 10),
+        # A message has no generation, and neither has an A2A 1.0 payload.
+        ({'message': {'messageId': 'm', 'taskId': 't3'}}, 'message', None),
+        ({'statusUpdate': {'taskId': 't3', 'status': {}}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': 'soon'}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': True}}, 'statusUpdate', None),
+        # Not a 64-bit generation: recorded as none, and the delivery is kept.
+        ({'statusUpdate': {'taskId': 't3', 'generation': '²'}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': '9' * 5000}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': str(2**63)}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': str(2**63 - 1)}}, 'statusUpdate', 2**63 - 1),
+        ({'statusUpdate': {'taskId': 't3', 'generation': '-5'}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': -5}}, 'statusUpdate', None),
+        ({'statusUpdate': {'taskId': 't3', 'generation': 2**70}}, 'statusUpdate', None),
+        # A2A 0.3 names the kind in the payload.
+        ({'kind': 'status-update', 'taskId': 't3', 'status': {}}, 'status-update', None),
+        ({'kind': 'task', 'id': 't3', 'status': {}}, 'task', None),
+    ])
+    def test_each_delivery_records_its_kind_and_generation(self, payload, kind, generation):
+        [notification] = self.stored(payload)
+        assert (notification['kind'], notification['generation']) == (kind, generation)
 
-    def test_a_message_delivery_is_refused(self):
-        async def deliver() -> int:
-            client = httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=create_notifications_app()),
-                base_url='http://receiver.test',
-            )
-            posted = await client.post(
-                '/notifications', json={'message': {'messageId': 'm', 'taskId': 't1'}}
-            )
-            await client.aclose()
-            return posted.status_code
+    def test_deliveries_are_kept_in_the_order_they_arrived(self):
+        payloads = [
+            {'task': {'id': 't3', 'generation': '1'}},
+            {'messageUpdate': {'taskId': 't3', 'generation': '2'}},
+            {'message': {'messageId': 'm', 'taskId': 't3'}},
+            {'statusUpdate': {'taskId': 't3', 'generation': '3'}},
+        ]
+        assert [(n['kind'], n['generation']) for n in self.stored(*payloads)] == [
+            ('task', 1), ('messageUpdate', 2), ('message', None), ('statusUpdate', 3),
+        ]
 
-        assert asyncio.run(deliver()) == 400
+    def test_traversal_reads_no_text_from_a_message_delivery(self):
+        """The traversal suite reads only the agent's text in a status update,
+        so a message delivery adds nothing to what it checks."""
+        event = {'message': {
+            'messageId': 'm', 'taskId': 't1', 'role': 'ROLE_AGENT',
+            'parts': [{'text': 'in a message'}],
+        }}
+        assert testlib._read_v10_notif(event) == []
 
     def test_traversal_reads_no_text_from_an_artifact_update(self):
         """The traversal suite reads the same receiver, and looks only for the
