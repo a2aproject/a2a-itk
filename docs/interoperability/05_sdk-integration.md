@@ -59,6 +59,8 @@ The proto also defines four behaviors that need A2A 1.1 at both ends of a call. 
 
 `hold_ms` and `await_input` are about the task, as `hold_task` is. An agent honors one when any `ReturnResponse` it gives itself sets it; one in an instruction that the agent passes on does not count. The largest `hold_ms` applies, and `hold_task` overrides it.
 
+The four 1.1 behaviors also need the called agent to declare the capabilities they use in its card: `capabilities.streaming` for `live_message` and `multi_turn`, which reach it on a stream, and `capabilities.userArtifacts` for `user_artifacts`. Without them it refuses those calls with `UnsupportedOperationError`, and the traversal fails.
+
 **Version negotiation.** Peers on a `v03` line send A2A 0.3 requests and expect 0.3 responses. An SDK that has a 0.3 compatibility layer should serve it on the same HTTP port (the ITK agents publish a 0.3 interface alongside the 1.0 one). An SDK without one records the fact in [`known_failures.yaml`](../../known_failures.yaml), as a2a-rs does.
 
 ### 2. Proto stubs
