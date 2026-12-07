@@ -14,6 +14,8 @@ class Notification(BaseModel):
     """Encapsulates default push notification data."""
 
     event: dict[str, Any]
+    #: The task the payload names, which the notification is stored under.
+    task_id: str | None = None
     token: str | None = None
     headers: dict[str, str] = {}
     #: What the payload is: the name of its one member for A2A 1.x, such as
@@ -162,6 +164,7 @@ def create_notifications_app() -> FastAPI:
             store[task_id].append(
                 Notification(
                     event=event_to_store,
+                    task_id=task_id,
                     token=token,
                     headers={k.lower(): v for k, v in request.headers.items()},
                     kind=kind,

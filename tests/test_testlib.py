@@ -153,6 +153,15 @@ class TestExtractTaskIdV10:
         [notification] = self.stored(payload)
         assert (notification['kind'], notification['generation']) == (kind, generation)
 
+    @pytest.mark.parametrize('payload', [
+        {'statusUpdate': {'taskId': 't3', 'status': {}}},
+        {'kind': 'status-update', 'taskId': 't3', 'status': {}},
+        {'message': {'messageId': 'm', 'taskId': 't3'}},
+    ])
+    def test_each_delivery_records_the_task_it_names(self, payload):
+        [notification] = self.stored(payload)
+        assert notification['task_id'] == 't3'
+
     def test_deliveries_are_kept_in_the_order_they_arrived(self):
         payloads = [
             {'task': {'id': 't3', 'generation': '1'}},
@@ -297,8 +306,127 @@ class TestTokenMatching:
     def test_a_pushed_state_with_a_longer_version_fails(self):
         token = 'traversal-completed:jsonrpc served:1.1'
         verify = testlib._verify_push_notification
-        assert asyncio.run(verify(['traversal-completed:jsonrpc served:1.10'], [token], 'S')) is False
-        assert asyncio.run(verify([token], [token], 'S')) is True
+        longer = {'t1': ['traversal-completed:jsonrpc served:1.10']}
+        assert asyncio.run(verify(longer, [token], 'S')) is False
+        assert asyncio.run(verify({'t1': [token]}, [token], 'S')) is True
+
+
+class TestPushedStates:
+    """Each state of a push traversal has to come from a task of its own."""
+
+    # The tokens as the compiler lists them: the innermost hop's first.
+    CHAIN = ['[b -> a (jsonrpc)]', '[a -> b (jsonrpc)]', 'traversal-completed:jsonrpc']
+    # The reply of each hop, from the entry agent's on.
+    WHOLE = '[a -> b (jsonrpc)]\n[b -> a (jsonrpc)]\ntraversal-completed:jsonrpc'
+    MIDDLE = '[b -> a (jsonrpc)]\ntraversal-completed:jsonrpc'
+    LAST = 'traversal-completed:jsonrpc'
+
+    @staticmethod
+    def verify(by_task: dict[str, list[str]], tokens: list[str]) -> bool:
+        return asyncio.run(testlib._verify_push_notification(by_task, tokens, 'S'))
+
+    def test_every_hop_pushed(self):
+        assert self.verify({'t1': [self.WHOLE], 't2': [self.MIDDLE], 't3': [self.LAST]}, self.CHAIN)
+
+    @pytest.mark.parametrize('missing', ['t2', 't3'])
+    def test_the_entry_push_does_not_stand_in_for_a_hop_that_pushed_nothing(self, missing):
+        by_task = {'t1': [self.WHOLE], 't2': [self.MIDDLE], 't3': [self.LAST]}
+        del by_task[missing]
+        assert not self.verify(by_task, self.CHAIN)
+
+    def test_a_task_may_say_more_than_its_own_state(self):
+        """Each state is matched to a task that said it, even when one task
+        could match several."""
+        by_task = {'t1': [self.WHOLE], 't2': [self.WHOLE], 't3': [self.LAST]}
+        assert self.verify(by_task, self.CHAIN)
+
+    def test_a_task_counts_once_however_often_it_pushed(self):
+        by_task = {'t1': [self.LAST, self.MIDDLE, self.WHOLE], 't3': [self.LAST]}
+        assert not self.verify(by_task, self.CHAIN)
+
+    def test_states_are_matched_whichever_order_the_tasks_arrived_in(self):
+        by_task = {'t3': [self.LAST], 't1': [self.WHOLE], 't2': [self.MIDDLE]}
+        assert self.verify(by_task, self.CHAIN)
+
+    # Two chains in one scenario, as with two transports: the entry agent's
+    # one task opens both.
+    TWO = [
+        '[b -> a (jsonrpc)]', '[a -> b (jsonrpc)]', 'traversal-completed:jsonrpc',
+        '[b -> a (grpc)]', '[a -> b (grpc)]', 'traversal-completed:grpc',
+    ]
+
+    @staticmethod
+    def chain(t: str) -> tuple[str, str, str]:
+        """The reply of each hop of one chain over transport ``t``."""
+        last = f'traversal-completed:{t}'
+        middle = f'[b -> a ({t})]\n{last}'
+        return f'[a -> b ({t})]\n{middle}', middle, last
+
+    def test_one_entry_task_opens_every_chain(self):
+        whole_j, middle_j, last_j = self.chain('jsonrpc')
+        whole_g, middle_g, last_g = self.chain('grpc')
+        by_task = {
+            'entry': [f'{whole_j}\n{whole_g}'],
+            'j2': [middle_j], 'j3': [last_j], 'g2': [middle_g], 'g3': [last_g],
+        }
+        assert self.verify(by_task, self.TWO)
+
+    @pytest.mark.parametrize('missing', ['j2', 'g2', 'g3'])
+    def test_a_hop_of_any_chain_that_pushed_nothing_fails(self, missing):
+        whole_j, middle_j, last_j = self.chain('jsonrpc')
+        whole_g, middle_g, last_g = self.chain('grpc')
+        by_task = {
+            'entry': [f'{whole_j}\n{whole_g}'],
+            'j2': [middle_j], 'j3': [last_j], 'g2': [middle_g], 'g3': [last_g],
+        }
+        del by_task[missing]
+        assert not self.verify(by_task, self.TWO)
+
+    def test_the_outermost_states_come_from_one_task(self):
+        """A task that opened one chain does not stand in for the entry task
+        of the other: both outermost states have to be one task's."""
+        whole_j, middle_j, last_j = self.chain('jsonrpc')
+        whole_g, middle_g, last_g = self.chain('grpc')
+        by_task = {
+            'entry': [whole_j], 'other': [whole_g],
+            'j2': [middle_j], 'j3': [last_j], 'g2': [middle_g], 'g3': [last_g],
+        }
+        assert not self.verify(by_task, self.TWO)
+
+    def test_an_entry_task_that_pushed_nothing_fails(self):
+        _, middle_j, last_j = self.chain('jsonrpc')
+        _, middle_g, last_g = self.chain('grpc')
+        by_task = {'j2': [middle_j], 'j3': [last_j], 'g2': [middle_g], 'g3': [last_g]}
+        assert not self.verify(by_task, self.TWO)
+
+    def test_notifications_are_read_by_task(self, monkeypatch):
+        events = [
+            {'task_id': 't1', 'event': {'statusUpdate': {'status': {'message': {
+                'role': 'ROLE_AGENT', 'parts': [{'text': 'one'}, {'text': 'two'}]}}}}},
+            {'task_id': 't2', 'event': {'status': {'message': {
+                'role': 'agent', 'parts': [{'text': 'old'}]}}}},
+            {'task_id': 't1', 'event': {'task': {'id': 't1'}}},
+            {'task_id': 't1', 'event': {'statusUpdate': {'status': {'message': {
+                'role': 'ROLE_AGENT', 'parts': [{'text': 'three'}]}}}}},
+        ]
+
+        class Client:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            async def get(self, _url):
+                return httpx.Response(200, json={'notifications': events})
+
+        monkeypatch.setattr(testlib.httpx, 'AsyncClient', Client)
+        assert asyncio.run(testlib.read_push_notifications('http://receiver')) == {
+            't1': ['one\ntwo', 'three'], 't2': ['old'],
+        }
 
 
 class TestFirstRequestVersion:
