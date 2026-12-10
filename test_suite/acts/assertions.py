@@ -35,6 +35,13 @@ a test writes the number `5`. The ordering operators (`gt`, `gte`, `lt`,
 comparison. Exact match does not convert: `generation: 5` does not match
 `"5"`, and the way to say "equals 5" is `{gte: 5, lte: 5}`.
 
+**Timestamps (spec §5.7).** ProtoJSON writes a `google.protobuf.Timestamp` as
+an RFC 3339 string, and one instant has several spellings:
+`"2026-01-01T00:00:05Z"` and `"2026-01-01T00:00:05.000Z"` are the same time.
+When both sides of an ordering operator are RFC 3339 date-times, or native
+`datetime` values, they are compared as instants. A timestamp against a number,
+or against a string that is not a date-time, does not hold.
+
 Nothing here performs I/O or knows about a transport; the runner supplies
 already-unwrapped values (spec §4.2's assertion root) and turns the results
 into report entries.
@@ -42,10 +49,12 @@ into report entries.
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Final
 
 from test_suite.acts.schema import CollectionMatch, ExpectError, NamedAssertion
@@ -188,8 +197,45 @@ def _as_number(value: Any) -> int | float | None:
     return integer_value(value)
 
 
+#: An RFC 3339 date-time, the form ProtoJSON writes a Timestamp in. The time
+#: zone is required: an instant without one names no point in time.
+_TIMESTAMP_TEXT: Final = re.compile(
+    r'(?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[Tt]'
+    r'(?P<time>[0-9]{2}:[0-9]{2}:[0-9]{2})(?P<fraction>\.[0-9]+)?'
+    r'(?P<zone>[Zz]|[+-][0-9]{2}:[0-9]{2})'
+)
+
+
+def timestamp_value(value: Any) -> tuple[datetime.datetime, Decimal] | None:
+    """``value`` as an instant, or ``None`` if it is not one.
+
+    An RFC 3339 date-time string, or a time-zone aware ``datetime``. The
+    instant is the second it falls in plus the fraction of that second, kept
+    apart because RFC 3339 allows more fractional digits than ``datetime``
+    holds: two instants a nanosecond apart must not compare equal.
+    """
+    # Not converted to UTC: two aware datetimes already compare as instants,
+    # and converting one near year 1 or 9999 can overflow.
+    if isinstance(value, datetime.datetime):
+        if value.utcoffset() is None:
+            return None
+        return value.replace(microsecond=0), Decimal(value.microsecond) / 1_000_000
+    if not isinstance(value, str):
+        return None
+    match = _TIMESTAMP_TEXT.fullmatch(value)
+    if match is None:
+        return None
+    zone = match['zone'].upper().replace('Z', '+00:00')
+    try:
+        whole = datetime.datetime.fromisoformat(f"{match['date']}T{match['time']}{zone}")
+    except ValueError:
+        return None
+    fraction = Decimal(match['fraction']) if match['fraction'] else Decimal(0)
+    return whole, fraction
+
+
 def _is_comparable(value: Any) -> bool:
-    return _as_number(value) is not None
+    return _as_number(value) is not None or timestamp_value(value) is not None
 
 
 def _is_array(value: Any) -> bool:
@@ -242,6 +288,11 @@ def _count_op(compare: Callable[[int, int], bool]) -> Callable[[Any, Any], bool]
 
 def _compare(op: Callable[[Any, Any], bool]) -> Callable[[Any, Any], bool]:
     def holds(argument: Any, actual: Any) -> bool:
+        operand = timestamp_value(argument)
+        if operand is not None:
+            # §5.7: a timestamp is compared only with another timestamp.
+            value = timestamp_value(actual)
+            return value is not None and op(value, operand)
         value = _as_number(actual)
         return value is not None and op(value, _as_number(argument))
 
@@ -811,4 +862,5 @@ __all__ = [
     'evaluate_status',
     'evaluate_until',
     'integer_value',
+    'timestamp_value',
 ]

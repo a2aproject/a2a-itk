@@ -71,15 +71,15 @@ class TestCorpusLoads:
         assert corpus.errors == []
 
     def test_expected_test_count(self, corpus):
-        """The 113 tests for A2A 1.0 and 60 that start at A2A 1.1. A change
-        here means the corpus moved; update the pin in PROVENANCE.md
-        deliberately."""
-        assert len(corpus) == 173
+        """The 113 tests for A2A 1.0, one more that holds only at 1.0, and 97
+        that start at A2A 1.1. A change here means the corpus moved; update the
+        pin in PROVENANCE.md deliberately."""
+        assert len(corpus) == 211
 
     def test_every_included_file_is_read(self, corpus):
-        """18 suite files plus the manifest itself. Four of the suite files
+        """20 suite files plus the manifest itself. Six of the suite files
         hold tests for A2A 1.1 only."""
-        assert len(corpus.sources) == 19
+        assert len(corpus.sources) == 21
         assert corpus.sources[0].name == 'suite.acts.yaml'
 
     def test_manifest_includes_every_suite_file_on_disk(self, corpus):
@@ -92,8 +92,8 @@ class TestCorpusLoads:
         assert corpus.suite_ids() == [
             'discovery', 'core-operations', 'history', 'multi-turn',
             'streaming', 'live-message', 'polling', 'generation', 'timeline',
-            'user-artifacts', 'error-handling', 'auth-security',
-            'version-negotiation', 'wire-format', 'data-types',
+            'timestamps', 'task-view', 'user-artifacts', 'error-handling',
+            'auth-security', 'version-negotiation', 'wire-format', 'data-types',
             'push-notifications', 'jsonrpc-transport', 'rest-transport',
             'grpc-transport', 'client-parsing',
         ]
@@ -101,7 +101,7 @@ class TestCorpusLoads:
     def test_level_breakdown(self, corpus):
         """Feeds the report's `by_level` summary (spec §13.2)."""
         assert {lv.value: len(corpus.by_level(lv)) for lv in Level} == {
-            'must': 105, 'should': 49, 'may': 19,
+            'must': 120, 'should': 71, 'may': 20,
         }
 
     def test_variables_come_from_the_manifest_and_suites(self, corpus):
@@ -115,7 +115,9 @@ class TestWhatARunAtEachVersionTakes:
     applies to, and a run takes only the tests for its version.
 
     The numbers for 1.0 are the ones this file pinned when the corpus had no
-    test for 1.1. Every SDK's results at 1.0 are scored on them, so they must
+    test for 1.1, plus `CORE-LIST-004`: a 1.0 requirement on the order of
+    ListTasks that had no test, and that A2A 1.1 changed, so it can only be
+    tested at 1.0. Every SDK's results at 1.0 are scored on them, so they must
     not move when tests for a newer version are added.
     """
 
@@ -123,14 +125,16 @@ class TestWhatARunAtEachVersionTakes:
         self, at_1_0
     ):
         """By id and in order, so a test that is renamed, dropped or given a
-        lower bound upstream shows up here by name."""
+        lower bound upstream shows up here by name. `CORE-LIST-004` is the one
+        addition."""
         assert [e.id for e in at_1_0] == [
             'CARD-DISC-001', 'CARD-DISC-002', 'CARD-DISC-003', 'CARD-DISC-004',
             'CARD-DISC-005', 'CARD-DISC-006', 'CARD-CACHE-001', 'CARD-SCHEMA-001',
             'CARD-EXT-001', 'CARD-DISC-007', 'CORE-SEND-001', 'CORE-SEND-002',
             'CORE-SEND-003', 'CORE-GET-001', 'CORE-GET-002', 'CORE-CANCEL-001',
             'CORE-CANCEL-002', 'CORE-FAIL-001', 'CORE-SEND-004', 'CORE-LIST-001',
-            'CORE-LIST-002', 'CORE-LIST-003', 'CORE-HIST-001', 'CORE-HIST-002',
+            'CORE-LIST-002', 'CORE-LIST-003', 'CORE-LIST-004', 'CORE-HIST-001',
+            'CORE-HIST-002',
             'CORE-HIST-003', 'CORE-HIST-004', 'CORE-HIST-005', 'CORE-HIST-006',
             'CORE-MULTI-001', 'CORE-MULTI-005', 'CORE-MULTI-006', 'CORE-MULTI-003',
             'CORE-CTX-001', 'STREAM-SSE-001', 'STREAM-SSE-002', 'STREAM-SSE-003',
@@ -158,31 +162,32 @@ class TestWhatARunAtEachVersionTakes:
 
     def test_every_test_added_for_1_1_says_so(self, corpus):
         assert {e.test.min_spec_version for e in corpus} == {None, '1.1'}
-        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 60
+        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 97
 
-    def test_one_test_ends_at_1_0(self, corpus, at_1_1):
-        """Over REST, POST is the subscribe verb only in A2A 1.0."""
+    def test_two_tests_end_at_1_0(self, corpus, at_1_1):
+        """Over REST, POST is the subscribe verb only in A2A 1.0, and only 1.0
+        lists tasks by last update."""
         assert [
             (e.id, e.test.max_spec_version) for e in corpus if e.test.max_spec_version
-        ] == [('REST-SUB-POST-001', '1.0')]
-        assert len(at_1_1) == 172
-        assert 'REST-SUB-POST-001' not in {e.id for e in at_1_1}
+        ] == [('CORE-LIST-004', '1.0'), ('REST-SUB-POST-001', '1.0')]
+        assert len(at_1_1) == 209
+        assert {'CORE-LIST-004', 'REST-SUB-POST-001'}.isdisjoint(e.id for e in at_1_1)
 
     def test_levels(self, at_1_0, at_1_1):
         assert {lv.value: len(at_1_0.by_level(lv)) for lv in Level} == {
-            'must': 65, 'should': 35, 'may': 13,
+            'must': 66, 'should': 35, 'may': 13,
         }
         assert {lv.value: len(at_1_1.by_level(lv)) for lv in Level} == {
-            'must': 105, 'should': 48, 'may': 19,
+            'must': 119, 'should': 70, 'may': 20,
         }
 
     def test_what_each_binding_is_scored_on(self, at_1_0, at_1_1):
         assert [
             len(_in_scope(at_1_0, binding).tests) for binding in TransportBinding
-        ] == [101, 88, 94]
+        ] == [102, 89, 95]
         assert [
             len(_in_scope(at_1_1, binding).tests) for binding in TransportBinding
-        ] == [155, 144, 147]
+        ] == [186, 181, 178]
 
     def test_a_suite_with_no_test_for_the_version_is_not_listed(self, at_1_0, at_1_1):
         assert at_1_0.suite_ids() == [
@@ -192,7 +197,7 @@ class TestWhatARunAtEachVersionTakes:
             'push-notifications', 'jsonrpc-transport', 'rest-transport',
             'grpc-transport', 'client-parsing',
         ]
-        assert len(at_1_1.suite_ids()) == 20
+        assert len(at_1_1.suite_ids()) == 22
 
     def test_a_run_at_1_0_needs_no_behavior_added_for_1_1(self, at_1_0):
         """The set an agent that implements A2A 1.0 already has."""
@@ -218,7 +223,7 @@ class TestWhatARunAtEachVersionTakes:
             for step in entry.test.steps:
                 counts[step.kind()] += 1
         assert counts == {
-            StepKind.OPERATION: 153,
+            StepKind.OPERATION: 157,
             StepKind.RAW: 24,
             StepKind.CLIENT: 9,
             StepKind.WEBHOOK: 5,
@@ -256,23 +261,23 @@ class TestCorpusShape:
             for step in entry.test.steps:
                 counts[step.kind()] += 1
         assert counts == {
-            StepKind.OPERATION: 263,
+            StepKind.OPERATION: 337,
             StepKind.RAW: 27,
-            StepKind.CLIENT: 14,
-            StepKind.WEBHOOK: 7,
+            StepKind.CLIENT: 15,
+            StepKind.WEBHOOK: 8,
             StepKind.ASSERTION: 0,
-            # One per live exchange test. The runner skips these tests.
-            StepKind.LIVE: 10,
+            # One per test that drives a live exchange.
+            StepKind.LIVE: 20,
         }
 
     def test_transport_restricted_tests_are_a_minority(self, corpus):
         """Most tests are transport-agnostic; that is what makes one corpus
         runnable against all three bindings."""
         restricted = [e for e in corpus if e.test.transport]
-        assert len(restricted) == 37
-        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 155
-        assert len(corpus.for_transport(TransportBinding.GRPC)) == 144
-        assert len(corpus.for_transport(TransportBinding.REST)) == 148
+        assert len(restricted) == 43
+        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 187
+        assert len(corpus.for_transport(TransportBinding.GRPC)) == 182
+        assert len(corpus.for_transport(TransportBinding.REST)) == 180
 
     def test_the_bindings_between_them_cover_the_whole_corpus(self, corpus):
         """The three sets overlap, but nothing falls through the gaps: every
@@ -365,6 +370,8 @@ class TestBehaviorContract:
             'tck-artifact-data',
             'tck-artifact-file',
             'tck-artifact-file-url',
+            'tck-artifact-owned',
+            'tck-artifact-shared',
             'tck-artifact-text',
             'tck-auth-required',
             'tck-cancel',
@@ -391,10 +398,10 @@ class TestBehaviorContract:
         that does needs the SUT to recognise the `tck-*` prefix and play along.
 
         Note the corpus also writes `requires_behaviors: []` explicitly on
-        some tests, so "declares the key" (133) is not "needs a behavior" (122).
+        some tests, so "declares the key" (170) is not "needs a behavior" (159).
         """
-        assert len([e for e in corpus if e.test.behaviors()]) == 122
-        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 133
+        assert len([e for e in corpus if e.test.behaviors()]) == 159
+        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 170
 
 
 class TestCorpusNeedsNoRewriting:
@@ -512,19 +519,23 @@ class TestUpstreamFixesArePinned:
             'SEC-AUTH-002', 'SEC-AUTH-003', 'SEC-EXTCARD-002', 'CORE-ERR-009',
             # need a receiver the SUT can actually POST to
             'PUSH-DELIV-001', 'PUSH-DELIV-002', 'PUSH-DELIV-003',
-            'SEC-PUSH-001', 'SEC-PUSH-002',
+            'PUSH-DELIV-004', 'SEC-PUSH-001', 'SEC-PUSH-002',
             'PUSH-VER-001', 'PUSH-VER-002', 'PUSH-VER-003',
             # need two streams open at once, or one broken mid-flight
             'STREAM-MULTI-001', 'STREAM-MULTI-002', 'STREAM-RESUB-001',
             'STREAM-RESUB-002',
             # keep one request open while sending another
-            'STREAM-MSGUPD-001', 'STREAM-MSGUPD-002', 'STREAM-OPEN-002',
-            'CORE-POLL-003', 'CORE-USERART-007',
+            'STREAM-MSGUPD-001', 'STREAM-MSGUPD-002', 'STREAM-MSGUPD-003',
+            'STREAM-OPEN-002', 'STREAM-TS-002', 'CORE-POLL-003',
+            'CORE-USERART-007',
             # drive a two-way live exchange
             'STREAM-LIVE-001', 'STREAM-LIVE-002', 'STREAM-LIVE-003',
             'STREAM-LIVE-004', 'STREAM-LIVE-005', 'STREAM-LIVE-006',
             'STREAM-LIVE-007', 'STREAM-LIVE-008', 'STREAM-LIVE-009',
-            'STREAM-LIVE-010',
+            'STREAM-LIVE-010', 'STREAM-LIVE-011', 'STREAM-LIVE-012',
+            'STREAM-LIVE-013', 'STREAM-LIVE-014', 'STREAM-LIVE-015',
+            'STREAM-LIVE-016', 'STREAM-LIVE-017', 'STREAM-LIVE-018',
+            'STREAM-LIVE-019',
         }
         for entry in corpus:
             for step in entry.test.steps:

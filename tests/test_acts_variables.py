@@ -313,6 +313,9 @@ class TestCorpusReferences:
         `specVersion` is the A2A version the run targets. A raw step that
         writes its own `A2A-Version` header names it, so that one test serves
         a run at 1.0 and a run at 1.1.
+
+        A capture is declared by a step, or by an `events` entry of a step
+        that opens a stream (§7).
         """
         injected = set()
         for loaded in suite.tests:
@@ -320,7 +323,10 @@ class TestCorpusReferences:
             declared = {
                 f'{step.id}.{name}'
                 for step in test.steps
-                for name in (step.capture or {})
+                for name in [
+                    *(step.capture or {}),
+                    *(step.expect_stream.all_event_captures() if step.expect_stream else {}),
+                ]
             }
             declared |= {f'{step.id}.response' for step in test.steps}
             for reference in references(test.model_dump(exclude_none=True, mode='json')):

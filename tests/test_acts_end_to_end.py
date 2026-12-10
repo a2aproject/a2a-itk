@@ -287,10 +287,15 @@ class TestAConformingAgentPassesAt11:
 
     def test_it_takes_the_tests_for_1_0_as_well(self, whole_corpus, whole_corpus_at_1_1):
         """Every JSON-RPC test of a run at 1.0 is also in the run at 1.1, and
-        passes there too: an agent that serves 1.1 still does what 1.0 asked."""
-        at_1_0 = {r.id for r in whole_corpus.results}
+        passes there too: an agent that serves 1.1 still does what 1.0 asked.
+
+        Except `CORE-LIST-004`: A2A 1.1 lists tasks by creation, not by last
+        update, so the order that test asks for holds only at 1.0.
+        """
+        at_1_0 = {r.id for r in whole_corpus.results} - {'CORE-LIST-004'}
         at_1_1 = {r.id: r.result for r in whole_corpus_at_1_1.results}
         assert at_1_0 < set(at_1_1)
+        assert 'CORE-LIST-004' not in at_1_1
         assert all(at_1_1[test_id] is Outcome.PASS for test_id in at_1_0)
 
     def test_every_step_of_a_passing_test_ran_and_compared_something(
@@ -430,6 +435,169 @@ class TestABrokenAgentFails:
         result = self.run_one(behaviors_path, 'SEC-PUSH-001', forget_the_credential)
         assert result.result is Outcome.FAIL
         assert 'Authorization' in result.failure.assertion_path
+
+
+class TestABrokenAgentFailsAt11:
+    """The same control for rules A2A 1.1 changed after its release candidate:
+    each test fails on an agent that breaks the rule it is about."""
+
+    def run_one(self, behaviors_path, test_id, customize) -> TestResult:
+        run = conformance_run(
+            behaviors_path, spec_version='1.1', test_ids=[test_id], customize=customize
+        )
+        (result,) = run.results
+        return result
+
+    def test_a_summary_that_still_carries_the_artifacts_is_caught(self, behaviors_path):
+        def ignore_the_view(agent: MockAgent) -> None:
+            full = agent._view
+            agent._view = lambda record, *, history_length=None, view=0: full(
+                record, history_length=history_length
+            )
+
+        result = self.run_one(behaviors_path, 'CORE-VIEW-001', ignore_the_view)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'summary'
+        assert 'artifacts' in result.failure.assertion_path
+
+    def test_a_created_at_that_moves_is_caught(self, behaviors_path):
+        def move_it(agent: MockAgent) -> None:
+            advance = agent._advance
+
+            def moving(record):
+                generation, now = advance(record)
+                record.task.created_at.CopyFrom(now)
+                return generation, now
+
+            agent._advance = moving
+
+        result = self.run_one(behaviors_path, 'CORE-TS-002', move_it)
+        assert result.result is Outcome.FAIL
+        assert result.failure.assertion_path == 'body.createdAt'
+
+    def test_an_event_time_that_is_not_the_recorded_time_is_caught(self, behaviors_path):
+        """`STREAM-TS-003` compares a captured event field with a later read."""
+        def another_time(agent: MockAgent) -> None:
+            emit = agent._emit
+
+            def skewed(record, generation, event):
+                if event.WhichOneof('payload') == 'status_update':
+                    event.status_update.timestamp.FromSeconds(1)
+                emit(record, generation, event)
+
+            agent._emit = skewed
+
+        result = self.run_one(behaviors_path, 'STREAM-TS-003', another_time)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'read'
+        assert result.failure.assertion_path == 'body.status.timestamp'
+
+    def test_an_agent_artifact_without_a_role_is_caught(self, behaviors_path):
+        def no_role(agent: MockAgent) -> None:
+            view = agent._view
+
+            def without(record, **kwargs):
+                task = view(record, **kwargs)
+                for artifact in task.artifacts:
+                    artifact.ClearField('role')
+                return task
+
+            agent._view = without
+
+        result = self.run_one(behaviors_path, 'CORE-ART-001', no_role)
+        assert result.result is Outcome.FAIL
+        assert 'role' in result.failure.assertion_path
+
+    def test_an_end_generation_left_unset_is_caught(self, behaviors_path):
+        """The release candidate let it stay unset until the last chunk."""
+        def unset(agent: MockAgent) -> None:
+            view = agent._view
+
+            def without(record, **kwargs):
+                task = view(record, **kwargs)
+                for artifact in task.artifacts:
+                    artifact.ClearField('end_generation')
+                return task
+
+            agent._view = without
+
+        result = self.run_one(behaviors_path, 'CORE-GEN-005', unset)
+        assert result.result is Outcome.FAIL
+        assert 'endGeneration' in result.failure.assertion_path
+
+    def test_a_listing_in_the_order_of_1_0_is_caught(self, behaviors_path):
+        def by_last_update(agent: MockAgent) -> None:
+            list_tasks = agent.list_tasks
+            agent.list_tasks = lambda request, version=(1, 1): list_tasks(request, (1, 0))
+
+        result = self.run_one(behaviors_path, 'CORE-LIST-005', by_last_update)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'list'
+
+    def test_an_update_to_an_artifact_the_agent_keeps_is_caught_when_accepted(
+        self, behaviors_path
+    ):
+        def share_everything(agent: MockAgent) -> None:
+            agent.behaviors['tck-artifact-owned'] = agent.behaviors['tck-artifact-shared']
+            accept = agent._accept
+
+            def accepting(request, version):
+                for record in agent._tasks.values():
+                    if record.behavior == 'tck-artifact-owned':
+                        record.behavior = 'tck-artifact-shared'
+                return accept(request, version)
+
+            agent._accept = accepting
+
+        result = self.run_one(behaviors_path, 'CORE-USERART-010', share_everything)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'edit'
+        assert 'expected an error' in result.failure.message
+
+    def test_a_status_time_that_is_not_the_time_of_its_update_is_caught(self, behaviors_path):
+        """The update that completes the task carries a `status.timestamp`
+        one second before its own `timestamp`, while the stored task keeps
+        the event's time: only the two fields of the one event disagree."""
+        def inner_time_off(agent: MockAgent) -> None:
+            emit = agent._emit
+
+            def skewed(record, generation, event):
+                if event.WhichOneof('payload') == 'status_update' and (
+                    event.status_update.status.state == pb.TASK_STATE_COMPLETED
+                ):
+                    event.status_update.status.timestamp.seconds -= 1
+                emit(record, generation, event)
+
+            agent._emit = skewed
+
+        result = self.run_one(behaviors_path, 'STREAM-TS-003', inner_time_off)
+        assert result.result is Outcome.FAIL
+        assert result.failure.assertion_path == 'same-event'
+
+    @pytest.mark.parametrize('test_id', ['CORE-USERART-008', 'CORE-USERART-009'])
+    def test_a_second_artifact_with_the_same_id_is_caught(self, behaviors_path, test_id):
+        """A client update for an existing artifact is stored as a second
+        artifact with that id, holding the result, and the first is kept."""
+        def duplicate(agent: MockAgent) -> None:
+            add = agent._add_artifact
+
+            def adding_another(record, chunk, *, append=False, last_chunk=True, role=pb.ROLE_AGENT):
+                kept = next(
+                    (a for a in record.task.artifacts if a.artifact_id == chunk.artifact_id), None
+                )
+                if kept is None:
+                    return add(record, chunk, append=append, last_chunk=last_chunk, role=role)
+                first = pb.Artifact()
+                first.CopyFrom(kept)
+                add(record, chunk, append=append, last_chunk=last_chunk, role=role)
+                record.task.artifacts.add().CopyFrom(first)
+
+            agent._add_artifact = adding_another
+
+        result = self.run_one(behaviors_path, test_id, duplicate)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'read'
+        assert result.failure.assertion_path == 'body.artifacts'
 
 
 class TestBehaviorGating:
@@ -714,7 +882,14 @@ class TestGenerationEndToEnd:
 
     def test_a_generation_that_does_not_advance_is_caught(self, behaviors_path, probe):
         def stand_still(agent: MockAgent) -> None:
-            agent._advance = lambda record: record.task.generation
+            advance = agent._advance
+
+            def unchanged(record):
+                _, now = advance(record)
+                record.task.generation -= 1
+                return record.task.generation, now
+
+            agent._advance = unchanged
 
         result = self.run(behaviors_path, probe, stand_still)['PROBE-GENERATION-ADVANCES']
         assert result.result is Outcome.FAIL
@@ -752,7 +927,12 @@ class TestGenerationEndToEnd:
                 if append:
                     # A further chunk of the same artifact: leave the
                     # generation where the first chunk put it.
-                    agent._advance = lambda record: record.task.generation
+                    def unchanged(record):
+                        _, now = advance(record)
+                        record.task.generation -= 1
+                        return record.task.generation, now
+
+                    agent._advance = unchanged
                 try:
                     add(record, chunk, append=append, **kwargs)
                 finally:
@@ -2012,13 +2192,12 @@ class TestTheMockAgentAt11:
                 )
                 return reply.payload
 
-            return await get(), await get(timelineLength=0), await get(timelineLength=1)
+            return await get(), await get(view='TASK_VIEW_SUMMARY'), await get(view='TASK_VIEW_FULL')
 
-        full, none, one = play(scenario)
+        full, summary, explicit = play(scenario)
         timeline = full['timeline']
-        assert [next(k for k in entry if k != 'generation') for entry in timeline] == [
-            'message', 'status', 'status', 'message', 'status', 'status',
-        ]
+        kinds = [next(k for k in entry if k in ('message', 'status')) for entry in timeline]
+        assert kinds == ['message', 'status', 'status', 'message', 'status', 'status']
         assert [int(entry['generation']) for entry in timeline] == [2, 3, 4, 5, 6, 7]
         # Client messages are entries of their own; what the agent says is
         # carried inside its status.
@@ -2026,8 +2205,11 @@ class TestTheMockAgentAt11:
         assert timeline[-1]['status']['message']['role'] == 'ROLE_AGENT'
         # The deprecated history is still populated for older clients.
         assert len(full['history']) == 4
-        assert 'timeline' not in none
-        assert one['timeline'] == timeline[-1:]
+        # A summary leaves out the timeline, the history and the artifacts;
+        # the full view is what an unset view gives.
+        assert {'timeline', 'history', 'artifacts'}.isdisjoint(summary)
+        assert summary['generation'] == full['generation']
+        assert explicit == full
 
     def test_a_client_written_artifact_is_stored_as_the_clients(self):
         async def scenario(agent, dispatcher):

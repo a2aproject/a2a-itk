@@ -49,6 +49,7 @@ from typing import Any, TypeVar
 
 import httpx
 from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from pyproto import a2a_pb2 as pb
 from pyproto import instruction_pb2
@@ -276,6 +277,8 @@ class _Record:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     #: Position in the order of last updates, for listing newest first.
     touched: int = 0
+    #: Position in the order of creation, for listing newest first at 1.1.
+    created: int = 0
 
 
 class _Stream:
@@ -343,10 +346,10 @@ class _Sse(httpx.AsyncByteStream):
 # ---------------------------------------------------------------------------
 
 #: The member of a `StreamRequest` that carries a message, by the name the
-#: generated stub gives it. Found by its type: A2A renamed the member after
-#: the 1.1 release candidate.
-_LIVE_SEND = next(
-    member.name
+#: generated stub gives it and by its JSON name. Found by its type: A2A renamed
+#: the member after the 1.1 release candidate.
+_LIVE_SEND, _LIVE_SEND_JSON = next(
+    (member.name, member.json_name)
     for member in pb.StreamRequest.DESCRIPTOR.oneofs_by_name['payload'].fields
     if member.message_type.name == 'SendMessageRequest'
 )
@@ -635,6 +638,7 @@ class MockAgent:
 
         self._tasks: dict[str, _Record] = {}
         self._sequence = 0
+        self._last_time: int | None = None
         self._outbox: asyncio.Queue[tuple[str, dict[str, str], dict[str, Any]]] | None = None
         self._postman: asyncio.Task[None] | None = None
 
@@ -661,6 +665,8 @@ class MockAgent:
             'tck-user-artifact-echo': self._user_artifact_echo,
             'tck-live-echo': self._live_echo,
             'tck-live-reject': self._live_echo,
+            'tck-artifact-owned': self._agent_artifact,
+            'tck-artifact-shared': self._agent_artifact,
         }
 
     # -- what the agent declares --------------------------------------------
@@ -890,7 +896,7 @@ class MockAgent:
         return MessageToDict(await self.get_task(_parse(params, pb.GetTaskRequest)))
 
     async def _rpc_list_tasks(self, params: Any, version: tuple[int, int]) -> Any:
-        return self.list_tasks(_parse(params, pb.ListTasksRequest))
+        return self.list_tasks(_parse(params, pb.ListTasksRequest), version)
 
     async def _rpc_cancel_task(self, params: Any, version: tuple[int, int]) -> Any:
         return MessageToDict(self.cancel_task(_parse(params, pb.CancelTaskRequest)))
@@ -944,7 +950,7 @@ class MockAgent:
             task=self._view(
                 accepted,
                 history_length=_optional(request.configuration, 'history_length'),
-                timeline_length=_optional(request.configuration, 'timeline_length'),
+                view=request.configuration.task_view,
             )
         )
 
@@ -979,18 +985,32 @@ class MockAgent:
         return self._view(
             record,
             history_length=_optional(request, 'history_length'),
-            timeline_length=_optional(request, 'timeline_length'),
+            view=request.view,
         )
 
-    def list_tasks(self, request: pb.ListTasksRequest) -> dict[str, Any]:
+    def list_tasks(
+        self, request: pb.ListTasksRequest, version: tuple[int, int] = V1_1
+    ) -> dict[str, Any]:
+        # Deprecated in A2A 1.1, and still honored: a status at or after it.
+        after = (
+            request.status_timestamp_after.ToNanoseconds()
+            if request.HasField('status_timestamp_after')
+            else None
+        )
         matching = [
             record
             for record in self._tasks.values()
             if (not request.context_id or record.task.context_id == request.context_id)
             and (not request.status or record.task.status.state == request.status)
+            and (after is None or record.task.status.timestamp.ToNanoseconds() >= after)
         ]
-        # Most recently updated first.
-        matching.sort(key=lambda record: record.touched, reverse=True)
+        if version < V1_1:
+            # A2A 1.0: the most recently updated first.
+            matching.sort(key=lambda record: record.touched, reverse=True)
+        else:
+            # A2A 1.1: the most recently created first, so that the order of
+            # the pages does not change while they are read.
+            matching.sort(key=lambda record: record.created, reverse=True)
 
         size = _optional(request, 'page_size') or 50
         try:
@@ -1005,11 +1025,15 @@ class MockAgent:
             view = self._view(
                 record,
                 history_length=_optional(request, 'history_length'),
-                timeline_length=_optional(request, 'timeline_length'),
+                view=request.view,
             )
-            if not request.include_artifacts:
-                # Left out altogether, not sent empty.
-                del view.artifacts[:]
+            if request.view == pb.TASK_VIEW_UNSPECIFIED:
+                # Without a view, a list keeps what it did before A2A 1.1:
+                # no timeline, and artifacts only when they are asked for.
+                del view.timeline[:]
+                if not request.include_artifacts:
+                    # Left out altogether, not sent empty.
+                    del view.artifacts[:]
             tasks.append(MessageToDict(view))
         # Written out by hand: every member of this response is always present,
         # the page token as an empty string on the last page.
@@ -1064,7 +1088,11 @@ class MockAgent:
             )
 
         send = getattr(request, _LIVE_SEND)
-        exchange = self._tasks.get(send.message.task_id) if send.HasField('message') else None
+        named = (
+            send.message.task_id if send.HasField('message')
+            else next((u.task_id for u in send.artifact_updates if u.task_id), '')
+        )
+        exchange = self._tasks.get(named) if named else None
         if exchange is not None and any(s.live for s in exchange.subscribers):
             return self._live_uplink(exchange, send, version)
 
@@ -1101,7 +1129,11 @@ class MockAgent:
                 else _STREAM_ERROR_CODES.get(exc.kind.code, 'INVALID_ARGUMENT')
             )
             rejection.error.message = str(exc)
-            rejection.error.reference_id = send.message.message_id
+            # The message the client sent, or the artifact it tried to write.
+            rejection.error.reference_id = (
+                send.message.message_id if send.HasField('message')
+                else next((u.artifact.artifact_id for u in send.artifact_updates), '')
+            )
             # Not a change to the task: no generation, no entry in the log,
             # and nothing for another subscriber or a webhook.
             for subscriber in record.subscribers:
@@ -1254,6 +1286,24 @@ class MockAgent:
                     UNSUPPORTED_OPERATION,
                     f'task {task_id} is in a terminal state and accepts no further input',
                 )
+            for update in updates:
+                owned = next(
+                    (a for a in record.task.artifacts
+                     if a.artifact_id == update.artifact.artifact_id),
+                    None,
+                )
+                if (
+                    owned is not None
+                    and owned.role == pb.ROLE_AGENT
+                    and record.behavior != 'tck-artifact-shared'
+                ):
+                    # The artifact was written by the agent, and this agent
+                    # lets a client work only on the one it shares.
+                    raise AgentError(
+                        INVALID_PARAMS,
+                        f'Invalid parameters: artifact {owned.artifact_id} was '
+                        f'written by the agent and cannot be changed by the client',
+                    )
             if context_id and context_id != record.task.context_id:
                 raise AgentError(
                     INVALID_PARAMS,
@@ -1329,11 +1379,29 @@ class MockAgent:
     ) -> _Record:
         task = pb.Task(id=str(uuid.uuid4()), context_id=context_id, generation=1)
         task.status.state = pb.TASK_STATE_SUBMITTED
-        task.status.timestamp.GetCurrentTime()
+        now = self._now()
+        task.status.timestamp.CopyFrom(now)
+        # A2A 1.1: fixed at creation, and moved forward by every change.
+        task.created_at.CopyFrom(now)
+        task.updated_at.CopyFrom(now)
         record = _Record(task=task, behavior=behavior, argument=argument, version=version)
         self._tasks[task.id] = record
         self._touch(record)
+        record.created = record.touched
         return record
+
+    def _now(self) -> Timestamp:
+        """The current time, never earlier than a time this agent gave before.
+
+        `updatedAt` must not decrease, and two changes in a row can read the
+        same clock. A2A orders events by generation, not by time.
+        """
+        now = Timestamp()
+        now.GetCurrentTime()
+        if self._last_time is not None and now.ToNanoseconds() <= self._last_time:
+            now.FromNanoseconds(self._last_time + 1)
+        self._last_time = now.ToNanoseconds()
+        return now
 
     # -- mutations --------------------------------------------------------------
     #
@@ -1346,8 +1414,10 @@ class MockAgent:
         stored.task_id = record.task.id
         stored.context_id = record.task.context_id
 
-        generation = self._advance(record)
-        record.task.timeline.add(generation=generation).message.CopyFrom(stored)
+        generation, now = self._advance(record)
+        entry = record.task.timeline.add(generation=generation)
+        entry.message.CopyFrom(stored)
+        entry.timestamp.CopyFrom(now)
         record.task.history.add().CopyFrom(stored)
 
         event = pb.StreamResponse()
@@ -1355,14 +1425,16 @@ class MockAgent:
         event.message_update.context_id = record.task.context_id
         event.message_update.message.CopyFrom(stored)
         event.message_update.generation = generation
+        event.message_update.timestamp.CopyFrom(now)
         self._emit(record, generation, event)
 
     def _set_status(self, record: _Record, state: int, text: str = '') -> None:
         status = record.task.status
-        generation = self._advance(record)
+        generation, now = self._advance(record)
         status.Clear()
         status.state = state
-        status.timestamp.GetCurrentTime()
+        # Deprecated in A2A 1.1, and still the time of the update that set it.
+        status.timestamp.CopyFrom(now)
         if text:
             said = status.message
             said.message_id = str(uuid.uuid4())
@@ -1372,13 +1444,16 @@ class MockAgent:
             said.parts.append(_text_part(text))
             record.task.history.add().CopyFrom(said)
         # An agent's message is recorded in the timeline inside its status.
-        record.task.timeline.add(generation=generation).status.CopyFrom(status)
+        entry = record.task.timeline.add(generation=generation)
+        entry.status.CopyFrom(status)
+        entry.timestamp.CopyFrom(now)
 
         event = pb.StreamResponse()
         event.status_update.task_id = record.task.id
         event.status_update.context_id = record.task.context_id
         event.status_update.status.CopyFrom(status)
         event.status_update.generation = generation
+        event.status_update.timestamp.CopyFrom(now)
         self._emit(record, generation, event)
 
     def _add_artifact(
@@ -1390,43 +1465,51 @@ class MockAgent:
         last_chunk: bool = True,
         role: int = pb.ROLE_AGENT,
     ) -> None:
-        generation = self._advance(record)
+        generation, now = self._advance(record)
+        # `artifactId` alone identifies an artifact.
         stored = next(
             (a for a in record.task.artifacts if a.artifact_id == chunk.artifact_id),
             None,
         )
         if stored is not None and append:
             stored.parts.extend(chunk.parts)
+        elif stored is not None:
+            # Replaced in place. Who created it, and when, does not change.
+            created_by, created_at = stored.role, stored.start_generation
+            stored.CopyFrom(chunk)
+            stored.role, stored.start_generation = created_by, created_at
         else:
-            if stored is None:
-                stored = record.task.artifacts.add()
+            stored = record.task.artifacts.add()
             stored.CopyFrom(chunk)
             # The generation an artifact sits at is the server's to assign,
-            # whoever wrote the artifact.
-            stored.ClearField('end_generation')
+            # whoever wrote the artifact, and so is the record of who did.
             stored.start_generation = generation
             stored.role = role
-        if last_chunk:
-            stored.end_generation = generation
+        # Set when the artifact is created and moved on by every update; the
+        # last chunk fixes it.
+        stored.end_generation = generation
+        stored.updated_at.CopyFrom(now)
 
         event = pb.StreamResponse()
         update = event.artifact_update
         update.task_id = record.task.id
         update.context_id = record.task.context_id
         update.artifact.CopyFrom(chunk)
-        update.artifact.role = role
+        update.artifact.role = stored.role
         update.artifact.start_generation = stored.start_generation
-        update.artifact.ClearField('end_generation')
-        if last_chunk:
-            update.artifact.end_generation = generation
+        update.artifact.end_generation = generation
+        update.artifact.updated_at.CopyFrom(now)
         update.append = append
         update.last_chunk = last_chunk
         update.generation = generation
         self._emit(record, generation, event)
 
-    def _advance(self, record: _Record) -> int:
+    def _advance(self, record: _Record) -> tuple[int, Timestamp]:
+        """Count one change to the task: its new generation, and its time."""
         record.task.generation += 1
-        return record.task.generation
+        now = self._now()
+        record.task.updated_at.CopyFrom(now)
+        return record.task.generation, now
 
     def _emit(self, record: _Record, generation: int, event: pb.StreamResponse) -> None:
         """Record one mutation's event and send it to everyone following."""
@@ -1472,14 +1555,16 @@ class MockAgent:
         record: _Record,
         *,
         history_length: int | None = None,
-        timeline_length: int | None = None,
+        view: int = pb.TASK_VIEW_UNSPECIFIED,
     ) -> pb.Task:
         """A copy of the task, cut to what the request asked for."""
-        view = pb.Task()
-        view.CopyFrom(record.task)
-        _trim(view.history, history_length)
-        _trim(view.timeline, timeline_length)
-        return view
+        task = pb.Task()
+        task.CopyFrom(record.task)
+        _trim(task.history, history_length)
+        if view == pb.TASK_VIEW_SUMMARY:
+            for name in ('artifacts', 'history', 'timeline'):
+                task.ClearField(name)
+        return task
 
     def _snapshot(self, record: _Record) -> pb.StreamResponse:
         return pb.StreamResponse(task=self._view(record))
@@ -1778,11 +1863,46 @@ class MockAgent:
         answered = 0
         while True:
             request = await self._next_request(record)
+            if not request.HasField('message'):
+                # Client-written artifacts only: applied when accepted, and
+                # not a message to answer.
+                continue
             if _text_of(request.message).strip().lower() == 'done':
                 self._set_status(record, pb.TASK_STATE_COMPLETED, 'live exchange complete')
                 return
             answered += 1
             self._set_status(record, pb.TASK_STATE_WORKING, f'live-echo:{answered}')
+
+    async def _agent_artifact(self, record: _Record, request: pb.SendMessageRequest) -> None:
+        """`tck-artifact-owned` and `tck-artifact-shared`.
+
+        Write one text artifact whose id is the argument, then wait for input:
+        in WORKING on a live exchange, in INPUT_REQUIRED otherwise. Whether a
+        client may update the artifact is decided when its request is
+        accepted. An accepted update is reported as `artifact-received:<text>`.
+        """
+        live = any(subscriber.live for subscriber in record.subscribers)
+        waiting = pb.TASK_STATE_WORKING if live else pb.TASK_STATE_INPUT_REQUIRED
+        self._set_status(record, pb.TASK_STATE_WORKING)
+        self._add_artifact(
+            record,
+            pb.Artifact(
+                artifact_id=record.argument or 'agent-artifact',
+                name=record.behavior,
+                parts=[_text_part('written by the agent')],
+            ),
+        )
+        self._set_status(record, waiting)
+        while True:
+            request = await self._next_request(record)
+            if request.HasField('message') and _text_of(request.message).strip() == 'done':
+                self._set_status(record, pb.TASK_STATE_COMPLETED, f'{record.behavior} completed')
+                return
+            if request.artifact_updates:
+                self._set_status(
+                    record, waiting,
+                    f'{ARTIFACT_RECEIVED}:{_text_of(request.artifact_updates[-1].artifact)}',
+                )
 
     # -- ITK instructions ---------------------------------------------------------
     #
@@ -2054,7 +2174,7 @@ class MockAgent:
         other agent's reply, then each answer in the order it arrived, and
         `stream-error:<code>` for each request it refused.
         """
-        downlink = self._rpc_stream(url, version, 'SendLiveMessage', {'sendMessage': params})
+        downlink = self._rpc_stream(url, version, 'SendLiveMessage', {_LIVE_SEND_JSON: params})
         reply: str | None = None
         answers: list[str] = []
         echoes = 0
@@ -2073,7 +2193,7 @@ class MockAgent:
                         later.message.parts.append(_text_part(f'follow-up {n}'))
                         await self._rpc(
                             url, version, 'SendLiveMessage',
-                            {'sendMessage': MessageToDict(later)},
+                            {_LIVE_SEND_JSON: MessageToDict(later)},
                         )
                     continue
                 if 'error' in event:

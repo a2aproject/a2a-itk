@@ -821,7 +821,7 @@ class TestCorpus:
                     yield loaded.test.id, step.id, step.expect_stream
 
     def test_how_many_there_are(self, suite):
-        assert len(list(self._blocks(suite))) == 36
+        assert len(list(self._blocks(suite))) == 55
 
     @pytest.mark.parametrize(
         'events',
