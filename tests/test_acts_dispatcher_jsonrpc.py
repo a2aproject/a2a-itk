@@ -158,6 +158,29 @@ class TestRequestConstruction:
         assert 'taskId' not in params
         assert params['message']['taskId'] == 't1'
 
+    def test_a_page_request_is_sent_as_written(self):
+        """`CORE-LIST-004` and `-005` read a context one task per page."""
+        handler = replying(result({'tasks': [], 'nextPageToken': ''}))
+        asyncio.run(make(handler).dispatch(
+            Operation.LIST_TASKS, {'contextId': 'c1', 'pageSize': 1, 'pageToken': 'p2'},
+        ))
+        params = json.loads(handler.seen[0].content)['params']
+        assert params == {'contextId': 'c1', 'pageSize': 1, 'pageToken': 'p2'}
+
+    def test_a_task_view_is_sent_as_written(self):
+        """A2A 1.1's `view` and `taskView` go into the params unchanged."""
+        handler = replying(result({}))
+        asyncio.run(make(handler).dispatch(
+            Operation.GET_TASK, {'id': 't1', 'view': 'TASK_VIEW_SUMMARY'}
+        ))
+        asyncio.run(make(handler).dispatch(
+            Operation.SEND_MESSAGE,
+            {'message': {'role': 'ROLE_USER'}, 'configuration': {'taskView': 'TASK_VIEW_FULL'}},
+        ))
+        first, second = (json.loads(r.content)['params'] for r in handler.seen)
+        assert first == {'id': 't1', 'view': 'TASK_VIEW_SUMMARY'}
+        assert second['configuration'] == {'taskView': 'TASK_VIEW_FULL'}
+
 
 class TestResponseReading:
     def test_payload_is_the_result_not_the_envelope(self):

@@ -465,6 +465,13 @@ class EventAssertion(_Model):
     description: str | None = None
     match: EventMatch | None = None
     index: int | None = Field(default=None, ge=0)
+    capture: dict[str, str] | None = Field(
+        default=None,
+        min_length=1,
+        description='Variable name -> dot-path into the event this entry '
+                    'matched, in the discriminated form (spec §7). Later '
+                    'steps read it as {{<step id>.<name>}}.',
+    )
 
 
 class StreamAssertions(_Model):
@@ -488,6 +495,13 @@ class StreamAssertions(_Model):
                     'the SUT closes fails the step.',
     )
 
+    def event_captures(self) -> dict[str, str]:
+        """Every name an `events` entry captures, with its path."""
+        captured: dict[str, str] = {}
+        for entry in self.events or ():
+            captured.update(entry.capture or {})
+        return captured
+
     def orderings(self) -> frozenset[Ordering]:
         """The ordering rules that apply, however `ordering` was written."""
         if self.ordering is None:
@@ -495,6 +509,29 @@ class StreamAssertions(_Model):
         if isinstance(self.ordering, Ordering):
             return frozenset({self.ordering})
         return frozenset(self.ordering)
+
+    @model_validator(mode='after')
+    def _only_events_capture(self) -> StreamAssertions:
+        for name in ('final_event', 'each_event'):
+            if 'capture' in (getattr(self, name) or {}):
+                raise ValueError(
+                    f'`{name}` takes no `capture`; capture from an `events` '
+                    f'entry, which names the one event it reads'
+                )
+        return self
+
+    @model_validator(mode='after')
+    def _one_entry_captures_a_name(self) -> StreamAssertions:
+        seen: set[str] = set()
+        for entry in self.events or ():
+            for name in entry.capture or {}:
+                if name in seen:
+                    raise ValueError(
+                        f'two `events` entries capture {name!r}; which value '
+                        f'a later step reads would depend on their order'
+                    )
+                seen.add(name)
+        return self
 
     @model_validator(mode='after')
     def _counts_are_consistent(self) -> StreamAssertions:
@@ -587,6 +624,36 @@ class ExpectStream(StreamAssertions):
             )
         return self
 
+    def all_event_captures(self) -> dict[str, str]:
+        """Every name an `events` entry captures, here or in a `streams` entry."""
+        captured = self.event_captures()
+        for plan in self.streams or ():
+            captured.update(plan.event_captures())
+        return captured
+
+    @model_validator(mode='after')
+    def _a_capture_names_one_stream(self) -> ExpectStream:
+        """An `events` entry captures only on a step that opens one stream.
+
+        With several `streams`, which stream a value came from would be
+        decided by arrival order, as for the step's own `capture`.
+        """
+        plans = self.streams or ()
+        if len(plans) > 1:
+            if self.event_captures() or any(plan.event_captures() for plan in plans):
+                raise ValueError(
+                    '`capture` in an `events` entry reads one stream, and this '
+                    f'step opens {len(plans)}'
+                )
+        elif plans:
+            both = set(self.event_captures()) & set(plans[0].event_captures())
+            if both:
+                raise ValueError(
+                    f'{sorted(both)} captured by an `events` entry of the step '
+                    f'and of its `streams` entry'
+                )
+        return self
+
     @model_validator(mode='after')
     def _stays_open_is_not_cut_short(self) -> ExpectStream:
         """The shared block applies to every stream, a cut one included."""
@@ -619,8 +686,17 @@ class ExpectWebhook(_Model):
     timeout_ms: int = Field(default=10_000, ge=0)
     #: Asserted against individual deliveries, in the forms `expect_stream`
     #: uses for the events of a stream. How a step waits for one particular
-    #: delivery, such as the one that reports the task completed.
+    #: delivery, such as the one that reports the task completed. Unlike
+    #: there, an entry takes no `capture` (spec §7).
     events: Annotated[list[EventAssertion], Field(min_length=1)] | None = None
+
+    @model_validator(mode='after')
+    def _no_capture_from_a_delivery(self) -> ExpectWebhook:
+        if any(entry.capture for entry in self.events or ()) or any(
+            'capture' in (getattr(self, name) or {}) for name in ('each_event', 'final_event')
+        ):
+            raise ValueError('`capture` is not allowed in an `expect_webhook` entry')
+        return self
     #: Asserted against every delivered notification's payload.
     each_event: dict[str, Assertion] | None = None
     #: Asserted against the most recent delivery only.
@@ -913,6 +989,14 @@ class Step(_Model):
             )
         if self.expect_error is not None and self.expect_stream is not None:
             raise ValueError('set either `expect_error` or `expect_stream`, not both')
+
+        if self.expect_stream is not None and self.capture:
+            both = set(self.capture) & set(self.expect_stream.all_event_captures())
+            if both:
+                raise ValueError(
+                    f'{sorted(both)} captured both by the step and by an '
+                    f'`events` entry; a later step could not tell which it reads'
+                )
 
         streams = self.expect_stream.streams if self.expect_stream else None
         if self.capture and streams and len(streams) > 1:

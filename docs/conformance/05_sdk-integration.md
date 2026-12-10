@@ -41,16 +41,18 @@ The standard prefixes (section 11.2) and what the runner's tests expect of each.
 
 The last two are in the spec and in every SDK's contract, but no test in the current corpus uses them. Implement them anyway; a corpus refresh may.
 
-A run at A2A 1.1 uses six more. An agent needs them only once it implements 1.1; a run at 1.0 asks for none of them, and its contract file need not list them.
+A run at A2A 1.1 uses eight more. An agent needs them only once it implements 1.1; a run at 1.0 asks for none of them, and its contract file need not list them.
 
 | Prefix | Expected outcome |
 | --- | --- |
 | `tck-progress-update` | Reports progress at least twice with a status update that keeps the task in `TASK_STATE_WORKING` and carries a new status message, then completes |
 | `tck-hold-working` | Stays in `TASK_STATE_WORKING` for the number of milliseconds given as the argument (`tck-hold-working 4000 ...`; 2000 without one) and emits no update in that time, then completes. A client message sent to the task meanwhile is accepted and added to the task, and is not answered |
 | `tck-stream-input-required` | On a streaming call: status `WORKING`, then status `INPUT_REQUIRED`, then waits. When the client sends a message to the task: status `WORKING`, then status `COMPLETED` |
-| `tck-user-artifact-echo` | Accepts artifacts written by the client for as long as the task is open. After each request it stays in `TASK_STATE_INPUT_REQUIRED` with the status message `artifact-received:<text>`, the text of the first part of the last artifact in that request. Completes when a client message has the text `done` |
-| `tck-live-echo` | On a live exchange: keeps the task in `TASK_STATE_WORKING` and answers every client message after the opening one with a status update whose message text is `live-echo:<n>`, counting from 1. Completes when a client message has the text `done` |
+| `tck-user-artifact-echo` | Accepts artifacts written by the client for as long as the task is open, and writes none of its own. After each request it stays in `TASK_STATE_INPUT_REQUIRED` with the status message `artifact-received:<text>`, the text of the first part of the last artifact in that request. Completes when a client message has the text `done` |
+| `tck-live-echo` | On a live exchange: keeps the task in `TASK_STATE_WORKING` and answers every client message after the opening one with a status update whose message text is `live-echo:<n>`, counting from 1. Completes when a client message has the text `done`. A task started with `returnImmediately` and joined later through a live exchange opened with `subscribe` behaves the same, with the first message as the opening one |
 | `tck-live-reject` | As `tck-live-echo`, but rejects every client message whose text starts with `reject` with a `StreamError` that carries the message's `messageId` in `referenceId`, and keeps the exchange open |
+| `tck-artifact-owned` | Writes one text artifact whose `artifactId` is the argument (`agent-artifact` without one), then waits for input: in `TASK_STATE_WORKING` on a live exchange, in `TASK_STATE_INPUT_REQUIRED` otherwise. Refuses a client update to that artifact with `InvalidParamsError`, or on a live exchange with a `StreamError` whose `referenceId` is the `artifactId`, and keeps the task open. Completes when a client message has the text `done` |
+| `tck-artifact-shared` | As `tck-artifact-owned`, but accepts a client update to the artifact, keeps its `role` as `ROLE_AGENT`, and stays in `TASK_STATE_INPUT_REQUIRED` with the status message `artifact-received:<text>`, the text of the first part of the update |
 
 The exact wording is in section 11.2 of the ACTS specification as [A2A #2468](https://github.com/a2aproject/A2A/pull/2468) proposes it, and may change while that pull request is under review. The two live behaviors are used only by the live exchange tests.
 
@@ -60,7 +62,7 @@ The exact wording is in section 11.2 of the ACTS specification as [A2A #2468](ht
 - A call whose message names a task that has a live exchange open is a later request of that exchange. It is answered with the task as it is, as one JSON document and not as a stream, and its effect is delivered on the open stream.
 - A call that opens with `subscribe` for a task that does not exist is refused with `TaskNotFoundError`, and every call is refused with `UnsupportedOperationError` when the card does not advertise `streaming`.
 
-The tests of rejected requests (a late `subscribe`, a message for another task, a request of an unknown kind, a declined message) run over gRPC only, where a rejection is a `StreamError` on the stream and the stream stays open.
+The tests of rejected requests (a late `subscribe`, a message for another task, a request of an unknown kind, a declined message, an update to an artifact the agent keeps) run over gRPC only, where a rejection is a `StreamError` on the stream and the stream stays open. One of them, `STREAM-LIVE-019`, checks that a rejection leaves the generation where it was. It can see that only if every accepted client message is also delivered on the exchange as a `message_update`, so that each change to the task is one event; it is a `should` test for that reason.
 
 Things that bite:
 

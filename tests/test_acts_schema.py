@@ -975,6 +975,89 @@ class TestExpectStream:
         assert s.events[0].artifact == {'exists': True}
 
 
+class TestEventCapture:
+    """`capture` on an `events` entry reads the event it matched (§7)."""
+
+    ENTRY = {
+        'match': 'any_position',
+        'status_update': {'status': {'state': 'TASK_STATE_COMPLETED'}},
+        'capture': {'completedAt': 'status_update.timestamp'},
+    }
+
+    @staticmethod
+    def _stream_step(**overrides):
+        return Step.model_validate({
+            'id': 's', 'operation': 'subscribe_to_task', 'params': {'id': 'T1'},
+            **overrides,
+        })
+
+    def test_it_is_a_control_key_not_an_assertion(self):
+        block = ExpectStream.model_validate({'events': [self.ENTRY]})
+        entry = block.events[0]
+        assert entry.capture == {'completedAt': 'status_update.timestamp'}
+        assert 'capture' not in (entry.model_extra or {})
+        assert block.event_captures() == {'completedAt': 'status_update.timestamp'}
+
+    def test_an_empty_capture_is_rejected(self):
+        with pytest.raises(ValidationError):
+            ExpectStream.model_validate({'events': [{**self.ENTRY, 'capture': {}}]})
+
+    def test_two_entries_may_not_capture_one_name(self):
+        with pytest.raises(ValidationError, match='two `events` entries capture'):
+            ExpectStream.model_validate({'events': [self.ENTRY, {**self.ENTRY, 'index': 0}]})
+
+    @pytest.mark.parametrize('where', ['final_event', 'each_event'])
+    def test_final_and_each_event_take_none(self, where):
+        with pytest.raises(ValidationError, match='takes no `capture`'):
+            ExpectStream.model_validate({where: {'capture': {'x': 'task.id'}}})
+
+    def test_not_on_a_step_that_opens_several_streams(self):
+        with pytest.raises(ValidationError, match='reads one stream'):
+            ExpectStream.model_validate({'events': [self.ENTRY], 'streams': [{}, {}]})
+        with pytest.raises(ValidationError, match='reads one stream'):
+            ExpectStream.model_validate({'streams': [{'events': [self.ENTRY]}, {}]})
+
+    def test_a_single_streams_entry_opens_one_stream(self):
+        """As for the step's own `capture`, one `streams` entry is one stream."""
+        for block in (
+            {'events': [self.ENTRY], 'streams': [{}]},
+            {'streams': [{'events': [self.ENTRY]}]},
+        ):
+            assert ExpectStream.model_validate(block).all_event_captures() == {
+                'completedAt': 'status_update.timestamp'
+            }
+
+    def test_the_step_and_its_one_streams_entry_may_not_capture_one_name(self):
+        with pytest.raises(ValidationError, match='and of its `streams` entry'):
+            ExpectStream.model_validate(
+                {'events': [self.ENTRY], 'streams': [{'events': [self.ENTRY]}]}
+            )
+
+    @pytest.mark.parametrize('where', ['events', 'each_event', 'final_event'])
+    def test_not_in_expect_webhook(self, where):
+        block = (
+            {'events': [self.ENTRY]} if where == 'events'
+            else {where: {'capture': {'x': 'task.id'}}}
+        )
+        with pytest.raises(ValidationError, match='not allowed in an `expect_webhook`'):
+            Step.model_validate({
+                'id': 'delivered', 'expect_webhook': {'task_id': 'T1', **block},
+            })
+
+    def test_a_name_the_step_also_captures_is_rejected(self):
+        with pytest.raises(ValidationError, match='captured both by the step'):
+            self._stream_step(
+                capture={'completedAt': 'task.id'},
+                expect_stream={'events': [self.ENTRY]},
+            )
+
+    def test_distinct_names_on_the_step_and_an_entry_are_fine(self):
+        step = self._stream_step(
+            capture={'taskId': 'task.id'}, expect_stream={'events': [self.ENTRY]}
+        )
+        assert step.capture == {'taskId': 'task.id'}
+
+
 class TestRawBlock:
     def test_unknown_method_is_rejected(self):
         with pytest.raises(ValidationError):

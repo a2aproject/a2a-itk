@@ -25,9 +25,10 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 #
 # One set of stubs serves A2A 1.0 and 1.1 runs: the 1.1 proto keeps every 1.0
 # field, enum value and RPC with its number and type, so these stubs encode
-# and decode 1.0 traffic unchanged. This is a release candidate: move the pin
-# to the final 1.1 tag once it exists.
-A2A_SPEC_REF="v1.1.0-rc"
+# and decode 1.0 traffic unchanged. This is a commit on the dev-1.1 branch, the
+# revision the mirrored ACTS corpus (scenarios/acts/PROVENANCE.md) was written
+# against: move the pin to the final 1.1 tag once it exists.
+A2A_SPEC_REF="97914c1b7f0b6ceff1e2a5e2b11894d72767c10d"
 A2A_PROTO_URL="https://raw.githubusercontent.com/a2aproject/A2A/${A2A_SPEC_REF}/specification/a2a.proto"
 
 mkdir -p pyproto
