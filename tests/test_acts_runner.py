@@ -35,7 +35,7 @@ from test_suite.acts.dispatcher.base import (
     WireError,
     WireResponse,
 )
-from test_suite.acts.dispatcher.params import stream_request
+from test_suite.acts.dispatcher.params import LIVE_REQUEST_MEMBERS, stream_request
 from test_suite.acts.runner import (
     CLIENT_PARSE_BEHAVIOR,
     DEFAULT_DELAY_MS,
@@ -70,6 +70,10 @@ from tests.mock_agent import SERVED_CASES, run_virtual
 CORPUS = (
     Path(__file__).resolve().parent.parent / 'scenarios' / 'acts' / 'suite.acts.yaml'
 )
+
+
+#: The `StreamRequest` member a message is sent in, as the stubs name it.
+LIVE_SEND = LIVE_REQUEST_MEMBERS['send_message']
 
 
 @pytest.fixture(scope='module')
@@ -1746,6 +1750,160 @@ class TestStreamingSteps:
         assert result.result is Outcome.ERROR
         assert "undefined variable 'nope'" in result.failure.message
 
+    # -- capture from the event an `events` entry matched (§7) ----------------
+
+    COMPLETED = status_update(
+        'TASK_STATE_COMPLETED', generation='4', timestamp='2026-01-01T00:00:05Z'
+    )
+
+    def completed_entry(self, **capture):
+        return {
+            'match': 'any_position',
+            'status_update': {'status': {'state': 'TASK_STATE_COMPLETED'}},
+            'capture': capture,
+        }
+
+    def read_back(self, timestamp):
+        """A later step comparing a value the stream captured."""
+        return Step(
+            id='read', operation=Operation.GET_TASK, params={'id': 'T1'},
+            expect={'body': {'status': {'timestamp': {
+                'gte': '{{s.completedAt}}', 'lte': '{{s.completedAt}}',
+            }}}},
+        ), FakeDispatcher(
+            ok({'id': 'T1', 'status': {'state': 'TASK_STATE_COMPLETED', 'timestamp': timestamp}}),
+            events=[self.SNAPSHOT, status_update('TASK_STATE_WORKING'), self.COMPLETED],
+        )
+
+    @pytest.mark.parametrize(
+        ('timestamp', 'outcome'),
+        [
+            ('2026-01-01T00:00:05Z', Outcome.PASS),
+            # The same instant, spelled differently (§5.7).
+            ('2026-01-01T00:00:05.000Z', Outcome.PASS),
+            ('2026-01-01T00:00:06Z', Outcome.FAIL),
+        ],
+    )
+    def test_an_any_position_entry_captures_from_the_event_it_matched(
+        self, timestamp, outcome
+    ):
+        """Not from the first event, which a step's own `capture` reads."""
+        read, dispatcher = self.read_back(timestamp)
+        watch = self.subscribe(expect_stream={'events': [
+            self.completed_entry(completedAt='status_update.timestamp'),
+        ]})
+        assert run(runner_for(dispatcher), a_test(watch, read)).result is outcome
+
+    def test_an_indexed_entry_captures_from_the_event_at_its_index(self):
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(expect_stream={'events': [{
+            'index': 1, 'status_update': {'generation': {'gte': 1}},
+            'capture': {'generation': 'statusUpdate.generation'},
+        }]})
+        after = Step(
+            id='after', operation=Operation.GET_TASK,
+            params={'id': 'T1', 'currentGeneration': '{{s.generation}}'},
+        )
+        assert run(runner_for(dispatcher), a_test(watch, after)).result is Outcome.PASS
+        assert dispatcher.calls[-1][1] == {'id': 'T1', 'currentGeneration': '4'}
+
+    def test_a_test_level_assertion_reads_an_event_capture(self):
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(
+            capture={'generation': 'task.generation'},
+            expect_stream={'events': [self.completed_entry(last='status_update.generation')]},
+        )
+        for gte, outcome in (('{{s.generation}}', Outcome.PASS), ('5', Outcome.FAIL)):
+            test = a_test(watch, assertions=[
+                {'source': '{{s.last}}', 'match': {'gte': gte}},
+            ])
+            assert run(runner_for(dispatcher), test).result is outcome
+
+    def test_the_capturing_step_cannot_read_its_own_event_capture(self):
+        """§7: the value is for later steps and the test's assertions."""
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(expect_stream={
+            'events': [self.completed_entry(last='status_update.generation')],
+            'final_event': {'generation': {'gte': '{{s.last}}'}},
+        })
+        result = run(runner_for(dispatcher), a_test(watch))
+        assert result.result is Outcome.ERROR
+        assert "captured nothing called 'last'" in result.failure.message
+
+    def test_the_capturing_steps_own_assertions_cannot_read_it_either(self):
+        """They run after the stream is evaluated, and still must not see it."""
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(
+            expect_stream={'events': [self.completed_entry(last='status_update.generation')]},
+            assertions=[{'source': '{{s.last}}', 'match': {'gte': 1}}],
+        )
+        result = run(runner_for(dispatcher), a_test(watch))
+        assert result.result is not Outcome.PASS
+        assert "captured nothing called 'last'" in result.failure.message
+
+    def test_an_entry_that_matches_nothing_fails_on_the_entry_not_the_capture(self):
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, status_update('TASK_STATE_FAILED')])
+        read, _ = self.read_back('2026-01-01T00:00:05Z')
+        watch = self.subscribe(expect_stream={'events': [
+            self.completed_entry(completedAt='status_update.timestamp'),
+        ]})
+        result = run(runner_for(dispatcher), a_test(watch, read))
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 's'
+        assert 'no event among the 2 received matched' in result.failure.message
+
+    def test_a_path_the_matched_event_does_not_carry_fails_the_step(self):
+        dispatcher = FakeDispatcher(
+            events=[self.SNAPSHOT, status_update('TASK_STATE_COMPLETED')]
+        )
+        watch = self.subscribe(expect_stream={'events': [
+            self.completed_entry(completedAt='status_update.timestamp'),
+        ]})
+        result = run(runner_for(dispatcher), a_test(watch))
+        assert result.result is Outcome.FAIL
+        assert "cannot capture 'completedAt'" in result.failure.message
+        assert 'a status_update event, the event events[0] matched' in result.failure.message
+
+    def test_an_entry_of_a_single_streams_entry_captures_too(self):
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(expect_stream={'streams': [{'events': [
+            self.completed_entry(last='status_update.generation'),
+        ]}]})
+        for gte, outcome in (('4', Outcome.PASS), ('5', Outcome.FAIL)):
+            test = a_test(watch, assertions=[{'source': '{{s.last}}', 'match': {'gte': gte}}])
+            assert run(runner_for(dispatcher), test).result is outcome
+
+    def test_a_step_that_fails_records_no_event_capture(self):
+        """A later entry's miss fails the step; an earlier entry's value is
+        not left behind for anything to read."""
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        runner = runner_for(dispatcher)
+        watch = self.subscribe(expect_stream={'events': [
+            self.completed_entry(last='status_update.generation'),
+            {'index': 0, 'task': {'id': 'T1'}, 'capture': {'nope': 'task.missing'}},
+        ]})
+        scope_seen = {}
+        original = runner._finish
+
+        def finish(step, scope, *args, **kwargs):
+            result = original(step, scope, *args, **kwargs)
+            scope_seen['scope'] = scope
+            return result
+
+        runner._finish = finish
+        result = run(runner, a_test(watch))
+        assert result.result is Outcome.FAIL
+        assert "cannot capture 'nope'" in result.failure.message
+        assert 'last' not in scope_seen['scope'].captures_for('s')
+
+    def test_an_event_capture_is_not_asserted_on_the_event(self):
+        """`capture` names paths to read; it says nothing the event must hold."""
+        dispatcher = FakeDispatcher(events=[self.SNAPSHOT, self.COMPLETED])
+        watch = self.subscribe(expect_stream={'events': [
+            self.completed_entry(completedAt='status_update.timestamp'),
+        ]})
+        assert run(runner_for(dispatcher), a_test(watch)).result is Outcome.PASS
+
     # -- stays_open_ms ---------------------------------------------------------
 
     WAITING = [status_update('TASK_STATE_WORKING'), status_update('TASK_STATE_INPUT_REQUIRED')]
@@ -2528,6 +2686,34 @@ class TestBackgroundSteps:
         assert result.failure.step_id == 'watch'
         assert "cannot capture 'taskId'" in result.failure.message
 
+    @pytest.mark.parametrize(('expected', 'outcome'), [('4', Outcome.PASS), ('5', Outcome.FAIL)])
+    def test_an_events_capture_on_a_background_stream_is_there_once_it_ends(
+        self, expected, outcome
+    ):
+        """It reads an event that may arrive after the next step has run, so
+        it is there for the test's own assertions, which run after every step."""
+        dispatcher = Schedule(streams={
+            Operation.SUBSCRIBE_TO_TASK: [
+                (0.0, self.TASK),
+                (1.0, status_update('TASK_STATE_COMPLETED', generation='4')),
+            ],
+        })
+        watch = self.watch(expect_stream={'events': [{
+            'match': 'any_position',
+            'status_update': {'status': {'state': 'TASK_STATE_COMPLETED'}},
+            'capture': {'last': 'status_update.generation'},
+        }]})
+        runner = runner_for(
+            dispatcher, clock=virtual_clock, sleep=asyncio.sleep,
+            capabilities=[RunnerRequirement.CONCURRENT_REQUESTS],
+        )
+        test = a_test(
+            watch, self.then(),
+            runner_requirements=['concurrent_requests'],
+            assertions=[{'source': '{{watch.last}}', 'match': {'gte': expected, 'lte': expected}}],
+        )
+        assert run_virtual(runner.run_test(test)).result is outcome
+
     # -- a test that stops early ---------------------------------------------------
 
     def test_a_step_that_does_not_pass_ends_the_test_and_closes_the_request(self):
@@ -3059,8 +3245,9 @@ class TestAgainstTheCorpus:
             if loaded.test.applies_to(binding)
             and any(step.kind() is StepKind.LIVE for step in loaded.test.steps)
         ]
-        # Four of the ten are for gRPC only, and one for the HTTP bindings.
-        assert len(live) == (9 if binding is TransportBinding.GRPC else 6)
+        # Of the 20, nine are for gRPC only (and `PUSH-DELIV-004`, which
+        # also needs a webhook), and one is for the HTTP bindings.
+        assert len(live) == (19 if binding is TransportBinding.GRPC else 10)
 
         outcomes = {}
         for test in live:
@@ -3070,8 +3257,15 @@ class TestAgainstTheCorpus:
                 clock=virtual_clock,
                 sleep=asyncio.sleep,
                 spec_version='1.1',
-                agent_card={'capabilities': {'streaming': True}},
-                capabilities=[RunnerRequirement.LIVE_STREAM],
+                agent_card={'capabilities': {
+                    'streaming': True, 'userArtifacts': True, 'pushNotifications': True,
+                }},
+                capabilities=[
+                    RunnerRequirement.LIVE_STREAM,
+                    RunnerRequirement.CONCURRENT_REQUESTS,
+                    RunnerRequirement.WEBHOOK_ENDPOINT,
+                ],
+                variables={'webhookUrl': 'http://webhook.test/notifications'},
             )
             result = run_virtual(runner.run_test(test))
             outcomes[test.id] = (
@@ -3660,7 +3854,7 @@ class TestLiveSteps:
         # One exchange, opened with the request as a `StreamRequest`: the
         # member is the wire's, and the message has been given an id.
         assert sut.opened == [(
-            {'sendMessage': {'message': {
+            {LIVE_SEND: {'message': {
                 'role': 'ROLE_USER', 'parts': [{'text': 'start'}],
                 'messageId': 'generated-id',
             }}},
@@ -3669,7 +3863,7 @@ class TestLiveSteps:
         assert sut.said() == ['first', 'second', 'done']
         # Each names the task the first event gave, which `capture` read.
         assert [
-            request['sendMessage']['message']['taskId'] for _, request in sut.sent
+            request[LIVE_SEND]['message']['taskId'] for _, request in sut.sent
         ] == ['T7', 'T7', 'T7']
         assert sut.closed
 
@@ -3748,6 +3942,59 @@ class TestLiveSteps:
         )
         assert self.play(sut, step).result is Outcome.PASS
         assert sut.said() == ['first', 'done']
+
+    # An artifact the agent writes either before the exchange opens, so that
+    # the opening snapshot already lists it, or after, in an update of its own.
+    ARTIFACT = {'artifactId': 'agent-artifact', 'parts': [{'text': 'by the agent'}]}
+    ARTIFACT_THERE = {'any_of': [
+        {'task': {'artifacts': [{'artifactId': 'agent-artifact'}]}},
+        {'artifact_update': {'artifact': {'artifactId': 'agent-artifact'}}},
+    ]}
+
+    @pytest.mark.parametrize(
+        ('written_after', 'sent_at'), [(None, 0.0), (2.0, 2.0)],
+        ids=['in the snapshot', 'in an update'],
+    )
+    def test_after_event_may_accept_any_of_several_events(self, written_after, sent_at):
+        """A request held for the artifact goes out at the first event that
+        shows it, whichever of the two that is."""
+        snapshot = {'task': {**self.TASK['task'], 'artifacts': [self.ARTIFACT]}}
+        closes = lambda said: [self.DONE, CLOSE]  # noqa: E731
+        sut = LiveSut([snapshot] if written_after is None else [self.TASK], closes)
+        if written_after is not None:
+            later = {'artifactUpdate': {'taskId': 'T7', 'artifact': self.ARTIFACT}}
+
+            async def write() -> None:
+                await asyncio.sleep(written_after)
+                sut._downlink.put_nowait(later)
+
+            opened = sut.live
+
+            def live(request, headers=None):
+                asyncio.ensure_future(write())
+                return opened(request, headers)
+
+            sut.live = live
+        step = self.step(
+            {**self.say('edit'), 'after_event': self.ARTIFACT_THERE},
+            expect_stream={'timeout_ms': 5000},
+        )
+        result = self.play(sut, step)
+        assert result.result is Outcome.PASS, result.failure
+        assert [(at, _said_in(request)) for at, request in sut.sent] == [(sent_at, 'edit')]
+
+    def test_after_event_with_any_of_waits_while_neither_has_come(self):
+        """The snapshot lists no artifact and no update follows: the request
+        is never sent, and the step says why."""
+        sut = LiveSut([self.TASK])
+        step = self.step(
+            {**self.say('edit'), 'id': 'edit', 'after_event': self.ARTIFACT_THERE},
+            expect_stream={'timeout_ms': 5000},
+        )
+        result = self.play(sut, step)
+        assert sut.said() == []
+        assert result.result is Outcome.FAIL
+        assert result.failure.assertion_path == "uplink['edit']"
 
     def test_the_step_is_sent_as_the_version_it_names(self):
         sut = self.echoing()
@@ -4215,7 +4462,7 @@ class TestLiveSteps:
             'message': {'role': 'ROLE_USER', 'parts': [{'text': 'done'}]},
         }}
         assert self.play(sut, self.step(request)).result is Outcome.PASS
-        assert sut.sent[0][1]['sendMessage']['message']['taskId'] == 'T7'
+        assert sut.sent[0][1][LIVE_SEND]['message']['taskId'] == 'T7'
 
     def test_over_grpc_any_kind_of_request_may_follow(self):
         rejection = {'error': {'code': 'FAILED_PRECONDITION'}}

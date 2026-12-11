@@ -158,6 +158,20 @@ class TestRequestConstruction:
         assert 'taskId' not in params
         assert params['message']['taskId'] == 't1'
 
+    def test_a_task_view_is_sent_as_written(self):
+        """A2A 1.1's `view` and `taskView` go into the params unchanged."""
+        handler = replying(result({}))
+        asyncio.run(make(handler).dispatch(
+            Operation.GET_TASK, {'id': 't1', 'view': 'TASK_VIEW_SUMMARY'}
+        ))
+        asyncio.run(make(handler).dispatch(
+            Operation.SEND_MESSAGE,
+            {'message': {'role': 'ROLE_USER'}, 'configuration': {'taskView': 'TASK_VIEW_FULL'}},
+        ))
+        first, second = (json.loads(r.content)['params'] for r in handler.seen)
+        assert first == {'id': 't1', 'view': 'TASK_VIEW_SUMMARY'}
+        assert second['configuration'] == {'taskView': 'TASK_VIEW_FULL'}
+
 
 class TestResponseReading:
     def test_payload_is_the_result_not_the_envelope(self):

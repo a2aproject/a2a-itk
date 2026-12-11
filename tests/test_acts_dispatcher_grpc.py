@@ -28,6 +28,7 @@ from test_suite.acts.dispatcher import (
     UnsupportedByBinding,
 )
 from test_suite.acts import load_suite
+from test_suite.acts.assertions import evaluate
 from test_suite.acts.dispatcher.base import (
     ExchangeEnded,
     MalformedResponse,
@@ -259,6 +260,19 @@ class TestProtoJsonProjection:
         part.data.struct_value['k'] = 'v'
         out = _to_dict(a2a_pb2.Message(message_id='m1', parts=[part]))
         assert out['parts'][0]['data'] == {'k': 'v'}
+
+    def test_a_timestamp_is_the_rfc_3339_string_in_utc(self):
+        """The string `type` and `matches` see on every binding, so the
+        corpus's timestamp checks hold over gRPC as well."""
+        task = a2a_pb2.Task(id='t1')
+        task.updated_at.FromNanoseconds(1_767_225_605_123_456_789)
+        task.status.timestamp.FromSeconds(1_767_225_605)
+        out = _to_dict(task)
+        assert out['updatedAt'] == '2026-01-01T00:00:05.123456789Z'
+        assert out['status']['timestamp'] == '2026-01-01T00:00:05Z'
+        assert evaluate(
+            {'updatedAt': {'type': 'string', 'matches': r'^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$'}}, out
+        ).ok
 
     def test_enums_are_names_and_fields_are_camel_case(self):
         out = _to_dict(
@@ -722,11 +736,36 @@ class TestRequestFieldsFromA2A11:
         agent = FakeAgent()
         call(agent, lambda d: d.dispatch(
             Operation.GET_TASK,
-            {'id': 't1', 'currentGeneration': generation, 'timelineLength': 3},
+            {'id': 't1', 'currentGeneration': generation, 'view': 'TASK_VIEW_SUMMARY'},
         ))
         _, request, _ = agent.calls[0]
         assert request.current_generation == 5
-        assert request.timeline_length == 3
+        assert request.view == a2a_pb2.TASK_VIEW_SUMMARY
+
+    def test_a_listing_with_a_view(self):
+        """`view` replaced `timelineLength` after the 1.1 release candidate;
+        the deprecated `includeArtifacts` still reaches the agent beside it."""
+        agent = FakeAgent()
+        call(agent, lambda d: d.dispatch(
+            Operation.LIST_TASKS,
+            {'view': 'TASK_VIEW_FULL', 'includeArtifacts': False},
+        ))
+        _, request, _ = agent.calls[0]
+        assert request.view == a2a_pb2.TASK_VIEW_FULL
+        assert request.HasField('include_artifacts')
+        assert not request.include_artifacts
+
+    def test_a_send_with_a_task_view(self):
+        agent = FakeAgent()
+        call(agent, lambda d: d.dispatch(
+            Operation.SEND_MESSAGE,
+            {
+                'message': {'role': 'ROLE_USER', 'messageId': 'm1', 'parts': [{'text': 'x'}]},
+                'configuration': {'taskView': 'TASK_VIEW_SUMMARY'},
+            },
+        ))
+        _, request, _ = agent.calls[0]
+        assert request.configuration.task_view == a2a_pb2.TASK_VIEW_SUMMARY
 
     @pytest.mark.parametrize('generation', [7, '7'])
     def test_a_subscription_resumed_from_a_generation(self, generation):
@@ -831,27 +870,39 @@ LIVE_SEND = next(
 )
 
 
-def _said(message: a2a_pb2.Message) -> str:
+def _said(message: a2a_pb2.Message | a2a_pb2.Artifact) -> str:
     return ''.join(part.text for part in message.parts).strip()
 
 
 class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
     """An agent that serves the live exchange over gRPC.
 
-    It plays `tck-live-echo` and `tck-live-reject` on the exchange, and
-    serves the two unary operations the live tests use beside it, with
-    `tck-multi-turn` for a task outside the exchange.
+    It plays `tck-live-echo`, `tck-live-reject` and `tck-artifact-owned` on
+    the exchange, and serves the two unary operations the live tests use
+    beside it, with `tck-multi-turn` for a task outside the exchange.
 
     ``on_rejection`` says what it does with a later request it has to reject:
     `'reject'` reports it as a `StreamError` and keeps the exchange open,
     which is what A2A asks. `'close'` ends the exchange, and `'abort'` ends
     it with an error status. `'apply'` reports it and applies the request all
-    the same.
+    the same, and `'advance'` reports it and advances the generation as if
+    the task had changed.
+
+    ``message_updates`` delivers each client message it accepts on the
+    downlink as a `message_update`, so that every change to the task is an
+    event.
     """
 
-    def __init__(self, *, streaming: bool = True, on_rejection: str = 'reject') -> None:
+    def __init__(
+        self,
+        *,
+        streaming: bool = True,
+        on_rejection: str = 'reject',
+        message_updates: bool = False,
+    ) -> None:
         self.streaming = streaming
         self.on_rejection = on_rejection
+        self.message_updates = message_updates
         self.tasks: dict[str, a2a_pb2.Task] = {}
         #: Every request received on a live exchange, in order.
         self.received: list[a2a_pb2.StreamRequest] = []
@@ -885,6 +936,44 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
         event.status_update.context_id = task.context_id
         event.status_update.status.CopyFrom(task.status)
         event.status_update.generation = task.generation
+        return event
+
+    def _write(self, task: a2a_pb2.Task, artifact_id: str, text: str) -> a2a_pb2.StreamResponse:
+        """Write one artifact of the task, and return the event that reports it.
+
+        An artifact that exists is replaced and keeps its role. A new one gets
+        `ROLE_AGENT`, also when the client wrote it: no live test reads the
+        role of a client artifact.
+        """
+        task.generation += 1
+        stored = next((a for a in task.artifacts if a.artifact_id == artifact_id), None)
+        if stored is None:
+            stored = task.artifacts.add(
+                artifact_id=artifact_id, role=a2a_pb2.ROLE_AGENT,
+                start_generation=task.generation,
+            )
+        del stored.parts[:]
+        stored.parts.add(text=text)
+        stored.end_generation = task.generation
+        event = a2a_pb2.StreamResponse()
+        event.artifact_update.task_id = task.id
+        event.artifact_update.context_id = task.context_id
+        event.artifact_update.artifact.CopyFrom(stored)
+        event.artifact_update.generation = task.generation
+        return event
+
+    def _record(self, task: a2a_pb2.Task, message: a2a_pb2.Message) -> a2a_pb2.StreamResponse:
+        """Add a client message to the task, and return the event that reports it."""
+        task.generation += 1
+        stored = task.history.add()
+        stored.CopyFrom(message)
+        stored.task_id = task.id
+        stored.context_id = task.context_id
+        event = a2a_pb2.StreamResponse()
+        event.message_update.task_id = task.id
+        event.message_update.context_id = task.context_id
+        event.message_update.message.CopyFrom(stored)
+        event.message_update.generation = task.generation
         return event
 
     async def _refuse(self, context, error: ErrorType, message: str) -> None:
@@ -954,14 +1043,19 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'not a request this agent knows')
 
         task = self._create()
-        declines = _said(getattr(opening, LIVE_SEND).message).startswith('tck-live-reject')
+        said = _said(getattr(opening, LIVE_SEND).message)
+        declines = said.startswith('tck-live-reject')
+        owned = said.split()[1] if said.startswith('tck-artifact-owned ') else None
         yield a2a_pb2.StreamResponse(task=task)
         yield self._move(task, a2a_pb2.TASK_STATE_WORKING)
+        if owned is not None:
+            yield self._write(task, owned, 'written by the agent')
+            yield self._move(task, a2a_pb2.TASK_STATE_WORKING)
 
         answered = 0
         async for later in request_iterator:
             self.received.append(later)
-            rejection = self._rejection_of(later, task, declines)
+            rejection = self._rejection_of(later, task, declines, owned)
             if rejection is not None:
                 if self.on_rejection == 'close':
                     return
@@ -969,6 +1063,8 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
                     await context.abort(
                         grpc.StatusCode.INVALID_ARGUMENT, 'not a request for this exchange'
                     )
+                if self.on_rejection == 'advance':
+                    task.generation += 1
                 yield rejection
                 if self.on_rejection != 'apply':
                     continue
@@ -979,14 +1075,25 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
                     self._move(named, a2a_pb2.TASK_STATE_COMPLETED)
                     continue
 
-            if _said(getattr(later, LIVE_SEND).message).lower() == 'done':
+            request = getattr(later, LIVE_SEND)
+            for update in request.artifact_updates:
+                yield self._write(task, update.artifact.artifact_id, _said(update.artifact))
+            if not request.HasField('message'):
+                continue
+            if self.message_updates:
+                yield self._record(task, request.message)
+            if _said(request.message).lower() == 'done':
                 yield self._move(task, a2a_pb2.TASK_STATE_COMPLETED)
                 return
             answered += 1
             yield self._move(task, a2a_pb2.TASK_STATE_WORKING, f'live-echo:{answered}')
 
     def _rejection_of(
-        self, request: a2a_pb2.StreamRequest, task: a2a_pb2.Task, declines: bool
+        self,
+        request: a2a_pb2.StreamRequest,
+        task: a2a_pb2.Task,
+        declines: bool,
+        owned: str | None = None,
     ) -> a2a_pb2.StreamResponse | None:
         """The `StreamError` for a later request this agent does not take."""
         rejection = a2a_pb2.StreamResponse()
@@ -1000,7 +1107,17 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
             rejection.error.code = 'FAILED_PRECONDITION'
             rejection.error.message = 'subscribe is only valid as the first request'
             return rejection
-        message = getattr(request, LIVE_SEND).message
+        send = getattr(request, LIVE_SEND)
+        written = {update.artifact.artifact_id for update in send.artifact_updates}
+        exists = any(artifact.artifact_id == owned for artifact in task.artifacts)
+        if owned in written and exists:
+            rejection.error.reference_id = owned
+            rejection.error.code = 'INVALID_ARGUMENT'
+            rejection.error.message = 'the client may not update an artifact the agent owns'
+            return rejection
+        if not send.HasField('message'):
+            return None
+        message = send.message
         rejection.error.reference_id = message.message_id
         if message.task_id != task.id:
             rejection.error.code = 'INVALID_ARGUMENT'
@@ -1016,6 +1133,75 @@ class LiveAgent(a2a_pb2_grpc.A2AServiceServicer):
 def live(agent: LiveAgent, coro_factory):
     """Run one coroutine against ``agent``, given a dispatcher for it."""
     return call(agent, coro_factory)
+
+
+class WritesLate(LiveAgent):
+    """`tck-artifact-owned` that writes its artifact ``after`` seconds into
+    the exchange, and takes requests in the meantime.
+
+    A client update to the artifact before it exists creates a client
+    artifact of that id. Once the agent has written it, an update is refused
+    with a `StreamError`. ``handled`` records what happened, in order.
+    """
+
+    def __init__(self, *, after: float = 0.3, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.after = after
+        self.handled: list[tuple[str, str]] = []
+
+    async def _exchange(self, request_iterator, context):
+        opening = await request_iterator.__anext__()
+        self.received.append(opening)
+        owned = _said(getattr(opening, LIVE_SEND).message).split()[1]
+        task = self._create()
+        yield a2a_pb2.StreamResponse(task=task)
+        yield self._move(task, a2a_pb2.TASK_STATE_WORKING)
+
+        requests: asyncio.Queue[a2a_pb2.StreamRequest] = asyncio.Queue()
+
+        async def read() -> None:
+            async for later in request_iterator:
+                await requests.put(later)
+
+        reader = asyncio.ensure_future(read())
+        writing: asyncio.Future | None = asyncio.ensure_future(asyncio.sleep(self.after))
+        getting: asyncio.Future | None = None
+        try:
+            while True:
+                getting = asyncio.ensure_future(requests.get())
+                await asyncio.wait(
+                    {getting} if writing is None else {getting, writing},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if writing is not None and writing.done():
+                    writing = None
+                    if not any(a.artifact_id == owned for a in task.artifacts):
+                        self.handled.append(('written', owned))
+                        yield self._write(task, owned, 'written by the agent')
+                        yield self._move(task, a2a_pb2.TASK_STATE_WORKING)
+                if not getting.done():
+                    getting.cancel()
+                    continue
+                later = getting.result()
+                self.received.append(later)
+                rejection = self._rejection_of(later, task, False, owned)
+                if rejection is not None:
+                    self.handled.append(('refused', rejection.error.reference_id))
+                    yield rejection
+                    continue
+                send = getattr(later, LIVE_SEND)
+                for update in send.artifact_updates:
+                    self.handled.append(('accepted', update.artifact.artifact_id))
+                    yield self._write(task, update.artifact.artifact_id, _said(update.artifact))
+                if send.HasField('message') and _said(send.message).lower() == 'done':
+                    self.handled.append(('done', ''))
+                    yield self._move(task, a2a_pb2.TASK_STATE_COMPLETED)
+                    return
+        finally:
+            reader.cancel()
+            for pending in (writing, getting):
+                if pending is not None:
+                    pending.cancel()
 
 
 def message(text: str, **fields: Any) -> dict:
@@ -1158,10 +1344,10 @@ class TestLiveExchange:
 class TestTheLiveCorpusTestsOverGrpc:
     """The corpus tests of the live exchange, run by the runner over gRPC.
 
-    Four of them are for gRPC only, because they send a later request that
-    an HTTP binding has no way to relate to its exchange. This is where
-    those run against an agent that does what they ask, and against agents
-    that do not.
+    Several of them are for gRPC only, because they send a later request
+    that an HTTP binding has no way to relate to its exchange, or expect a
+    `StreamError` for it. This is where those run against an agent that does
+    what they ask, and against agents that do not.
     """
 
     CORPUS = Path(__file__).resolve().parent.parent / 'scenarios' / 'acts' / 'suite.acts.yaml'
@@ -1173,7 +1359,9 @@ class TestTheLiveCorpusTestsOverGrpc:
             runner = Runner(
                 dispatcher,
                 spec_version='1.1',
-                agent_card={'capabilities': {'streaming': agent.streaming}},
+                agent_card={'capabilities': {
+                    'streaming': agent.streaming, 'userArtifacts': True,
+                }},
                 capabilities=[RunnerRequirement.LIVE_STREAM],
             )
             return runner.run_test(test)
@@ -1184,12 +1372,75 @@ class TestTheLiveCorpusTestsOverGrpc:
         'STREAM-LIVE-001', 'STREAM-LIVE-002',
         # For gRPC only.
         'STREAM-LIVE-005', 'STREAM-LIVE-006', 'STREAM-LIVE-007', 'STREAM-LIVE-008',
-        'STREAM-LIVE-010',
+        'STREAM-LIVE-010', 'STREAM-LIVE-018',
     ])
     def test_an_agent_that_conforms_passes(self, test_id):
         result = self.run(test_id, LiveAgent())
         assert result.result is Outcome.PASS, result.failure
         assert all(step.checks > 0 for step in result.steps)
+
+    # -- a rejection leaves the generation where it was -----------------------------
+
+    def test_an_agent_that_delivers_every_change_passes_the_generation_test(self):
+        """`STREAM-LIVE-019` needs client messages on the downlink."""
+        result = self.run('STREAM-LIVE-019', LiveAgent(message_updates=True))
+        assert result.result is Outcome.PASS, result.failure
+
+    def test_an_agent_that_advances_the_generation_on_a_rejection_is_caught(self):
+        """It stores nothing for the rejected message, so the task and the
+        events look right; only the generation of the next event shows it.
+        `STREAM-LIVE-015`, the test of what a rejection leaves behind, does
+        not catch it."""
+        agent = LiveAgent(message_updates=True, on_rejection='advance')
+        result = self.run('STREAM-LIVE-019', agent)
+        assert result.result is Outcome.FAIL
+        assert result.failure.step_id == 'exchange'
+        assert 'generation' in result.failure.message
+        assert 'a stream that misses no change' in result.failure.message
+
+    def test_an_agent_that_does_not_deliver_client_messages_fails_the_generation_test(self):
+        """Without `message_update` events the test cannot see a gap, so it
+        fails, which is why it is a `should` test."""
+        result = self.run('STREAM-LIVE-019', LiveAgent())
+        assert result.result is Outcome.FAIL
+        assert 'message_update' in result.failure.message
+
+    # -- the update waits for the artifact it updates -------------------------------
+
+    def test_an_artifact_already_in_the_snapshot_releases_the_update(self):
+        """The agent wrote the artifact before the exchange opened, so no
+        artifact update follows: the snapshot alone has to release the
+        update. A later write is checked in the runner's own tests, on
+        virtual time."""
+        class WroteItFirst(LiveAgent):
+            async def _exchange(self, request_iterator, context):
+                first = True
+                async for event in super()._exchange(request_iterator, context):
+                    if first:
+                        task = self.tasks[event.task.id]
+                        task.artifacts.add(
+                            artifact_id='stream-live-018-agent', role=a2a_pb2.ROLE_AGENT,
+                            start_generation=1, end_generation=1,
+                        ).parts.add(text='written by the agent')
+                        event.task.CopyFrom(task)
+                        first = False
+                        yield event
+                    elif not event.HasField('artifact_update'):
+                        yield event
+
+        result = self.run('STREAM-LIVE-018', WroteItFirst())
+        assert result.result is Outcome.PASS, result.failure
+
+    def test_an_agent_that_writes_its_artifact_late_still_passes(self):
+        """The agent serves requests while it works, and writes its artifact
+        a moment after the exchange opens. An update that reached it before
+        the artifact existed would create a client artifact of that id, which
+        A2A allows, and no `StreamError` would come; the test holds the
+        update until the artifact is on the downlink."""
+        agent = WritesLate()
+        result = self.run('STREAM-LIVE-018', agent)
+        assert result.result is Outcome.PASS, result.failure
+        assert [kind for kind, _ in agent.handled] == ['written', 'refused', 'done']
 
     def test_an_agent_without_streaming_refuses_the_exchange(self):
         result = self.run('STREAM-LIVE-009', LiveAgent(streaming=False))

@@ -113,6 +113,23 @@ class TestAddressing:
         )
         assert handler.seen[0].url.params['includeArtifacts'] == 'true'
 
+    @pytest.mark.parametrize('operation', [Operation.GET_TASK, Operation.LIST_TASKS])
+    def test_a_task_view_travels_in_the_query(self, operation):
+        """A2A 1.1's `view`, as the enum value name ProtoJSON writes."""
+        handler = replying({'id': 't1', 'tasks': []})
+        params = {'view': 'TASK_VIEW_SUMMARY'}
+        if operation is Operation.GET_TASK:
+            params['id'] = 't1'
+        asyncio.run(make(handler).dispatch(operation, params))
+        assert handler.seen[0].url.params['view'] == 'TASK_VIEW_SUMMARY'
+
+    def test_a_status_time_filter_travels_in_the_query_as_written(self):
+        handler = replying({'tasks': []})
+        asyncio.run(make(handler).dispatch(
+            Operation.LIST_TASKS, {'statusTimestampAfter': '2000-01-01T00:00:00Z'}
+        ))
+        assert handler.seen[0].url.params['statusTimestampAfter'] == '2000-01-01T00:00:00Z'
+
     def test_push_config_paths_use_the_a2a_collection_name(self):
         """ACTS §4.1 writes `/pushNotifications`, which 404s."""
         handler = replying({'id': 'c1'})

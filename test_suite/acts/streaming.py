@@ -338,11 +338,12 @@ def event_matches(assertion: Mapping[str, Any], event: StreamedEvent) -> bool:
 def _event_assertion_body(assertion: EventAssertion) -> dict[str, Any]:
     """The assertion tree inside an `event-assertion`, minus its own controls.
 
-    `description`, `match` and `index` say *which* event to check; everything
-    else — declared as extras on the model — says what it must look like.
+    `description`, `match` and `index` say *which* event to check, and
+    `capture` what to take from it; everything else — declared as extras on
+    the model — says what it must look like.
     """
     body = assertion.model_dump(exclude_none=True)
-    for control in ('description', 'match', 'index'):
+    for control in ('description', 'match', 'index', 'capture'):
         body.pop(control, None)
     return body
 
@@ -412,6 +413,24 @@ def evaluate_events(
             assertion, position, events, path=path, had=had
         )
     return result
+
+
+def matched_event(
+    assertion: EventAssertion, position: int, events: Sequence[StreamedEvent]
+) -> StreamedEvent | None:
+    """The event an `events` entry is about, if it arrived and matches.
+
+    The event at the entry's position or `index`, or with `match:
+    any_position` the first event in stream order that satisfies it. This is
+    the event an entry's `capture` reads (spec §7).
+    """
+    body = _event_assertion_body(assertion)
+    at = _addressed(assertion, position)
+    if at is None:
+        return next((event for event in events if event_matches(body, event)), None)
+    if at >= len(events) or not event_matches(body, events[at]):
+        return None
+    return events[at]
 
 
 def awaits_events(
@@ -537,6 +556,7 @@ __all__ = [
     'check_ordering',
     'evaluate_events',
     'evaluate_stream',
+    'matched_event',
     'event_matches',
     'normalize',
 ]

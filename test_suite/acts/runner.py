@@ -82,6 +82,7 @@ from test_suite.acts.loader import LoadedSuite
 from test_suite.acts.schema import (
     DEFAULT_SPEC_VERSION,
     Backoff,
+    ExpectStream,
     Level,
     LiveRequest,
     Operation,
@@ -101,6 +102,7 @@ from test_suite.acts.streaming import (
     evaluate_events,
     evaluate_stream,
     event_matches,
+    matched_event,
     normalize,
 )
 from test_suite.acts.wire_map import (
@@ -110,7 +112,13 @@ from test_suite.acts.wire_map import (
     interface_serving,
     interface_version,
 )
-from test_suite.acts.variables import PathError, Scope, UnresolvedVariable
+from test_suite.acts.variables import (
+    MISSING,
+    PathError,
+    Scope,
+    UnresolvedVariable,
+    read_path,
+)
 
 
 _M = TypeVar('_M', bound=BaseModel)
@@ -1781,7 +1789,20 @@ class Runner:
             result += one if len(plans) == 1 else _within_stream(one, index, plan)
 
         result += duration
-        return self._finish(step, scope, result, started, attempts=1, missed=missed)
+        captured: dict[str, Any] = {}
+        if block is not None and result.ok and missed is None:
+            # One stream: its `events`, and those of its `streams` entry if
+            # it has one. The schema refuses an entry `capture` on several.
+            read = [block, *(p for p in plans if p is not None)] if len(plans) == 1 else [block]
+            captured, missed = self._capture_from_events(step, read, first_stream)
+        finished = self._finish(step, scope, result, started, attempts=1, missed=missed)
+        if finished.result is Outcome.PASS:
+            # Recorded after the step's own `assertions` ran: a value an
+            # `events` entry captures is for later steps and the test's
+            # `assertions` (§7).
+            for name, value in captured.items():
+                scope.record(step.id, name, value)
+        return finished
 
     def _stream_refusal(
         self,
@@ -1989,16 +2010,49 @@ class Runner:
                 f'step {step.id!r} cannot capture {names}: '
                 f'the stream produced no event'
             )
-        first = events[0]
-        if first.kind is None:
-            view, kind = first.raw, 'an event of an unknown kind'
-        else:
-            view = {**first.raw, first.kind: first.payload}
-            kind = f'a {first.kind} event'
+        view, kind = _discriminated(events[0])
         missed = self._capture(step, scope, view)
         if missed is not None:
             missed += f'; only the first event is read, and it is {kind}'
         return missed
+
+    def _capture_from_events(
+        self, step: Step, blocks: list[ExpectStream | StreamPlan], events: list[StreamedEvent]
+    ) -> tuple[dict[str, Any], str | None]:
+        """Read the `capture` of each `events` entry from the event it matched.
+
+        Returns the values and a failure message, or ``None``. The values are
+        not recorded here, because the step's own assertions must not see
+        them. An entry that matched no event has already failed the step, so
+        a miss is a path the matched event does not carry.
+        """
+        captured: dict[str, Any] = {}
+        entries = [
+            (position, entry)
+            for block in blocks
+            for position, entry in enumerate(block.events or ())
+        ]
+        for position, entry in entries:
+            if not entry.capture:
+                continue
+            event = matched_event(entry, position, events)
+            if event is None:
+                return captured, (
+                    f'step {step.id!r} cannot capture '
+                    f'{", ".join(repr(name) for name in entry.capture)}: '
+                    f'events[{position}] matched no event'
+                )
+            view, kind = _discriminated(event)
+            for name, path in entry.capture.items():
+                value = read_path(view, path)
+                if value is MISSING:
+                    return captured, (
+                        f'step {step.id!r} cannot capture {name!r}: no value at '
+                        f'path {path!r} in {kind}, the event events[{position}] '
+                        f'matched'
+                    )
+                captured[name] = value
+        return captured, None
 
     def _finish(
         self,
@@ -2362,6 +2416,18 @@ def _resolved(model: _M, scope: Scope, *, keep: tuple[str, ...] = ()) -> _M:
     data = model.model_dump(exclude_none=True)
     held = {name: data.pop(name) for name in keep if name in data}
     return type(model).model_validate({**scope.substitute(data), **held})
+
+
+def _discriminated(event: StreamedEvent) -> tuple[Any, str]:
+    """An event as a `capture` path reads it, and how a message names it.
+
+    With its kind named first, under both the spelling a test writes
+    (`status_update`) and the one the wire uses (`statusUpdate`); an event of
+    a kind the runner does not know is read as it arrived.
+    """
+    if event.kind is None:
+        return event.raw, 'an event of an unknown kind'
+    return {**event.raw, event.kind: event.payload}, f'a {event.kind} event'
 
 
 def _name_of(error: WireError) -> str:
