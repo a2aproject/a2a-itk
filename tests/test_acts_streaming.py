@@ -37,6 +37,10 @@ def suite():
     return load_suite(CORPUS)
 
 
+def task(state: str, index: int) -> StreamedEvent:
+    return normalize({'task': {'id': 'T1', 'status': {'state': state}}}, index)
+
+
 def status(state: str, index: int = 0, **extra) -> StreamedEvent:
     return normalize(
         {'statusUpdate': {'taskId': 'T1', 'status': {'state': state}, **extra}}, index
@@ -170,6 +174,14 @@ class TestOrdering:
     def test_every_terminal_state_is_final(self, terminal):
         events = [status(terminal, 0), status('TASK_STATE_WORKING', 1)]
         assert not check_ordering(events).ok
+
+    @pytest.mark.parametrize('terminal', sorted(TERMINAL_STATES))
+    def test_artifact_after_terminal_state_fails(self, terminal):
+        result = check_ordering([status(terminal, 0), artifact(1, text='late')])
+        assert not result.ok
+        assert result.first.operator == 'ordering'
+        assert result.first.path == 'events[1].artifact_update'
+        assert terminal in result.first.message
 
     def test_input_required_back_to_working_is_legal(self):
         events = [
@@ -385,6 +397,29 @@ class TestCorpus:
             status('TASK_STATE_COMPLETED', 2),
         ]
         assert not evaluate_stream(expect, bad).ok
+
+    def test_final_snapshot_does_not_hide_a_late_artifact(self, suite):
+        expect = suite.by_id('STREAM-SSE-001').test.steps[0].expect_stream
+        events = [
+            task('TASK_STATE_WORKING', 0),
+            status('TASK_STATE_COMPLETED', 1),
+            artifact(2, text='late'),
+            task('TASK_STATE_COMPLETED', 3),
+        ]
+        result = evaluate_stream(expect, events)
+        assert not result.ok
+        assert result.first.path == 'events[2].artifact_update'
+
+    def test_final_snapshot_is_allowed_with_or_without_an_earlier_artifact(self, suite):
+        expect = suite.by_id('STREAM-SSE-001').test.steps[0].expect_stream
+        working = task('TASK_STATE_WORKING', 0)
+        completed = 'TASK_STATE_COMPLETED'
+        assert evaluate_stream(expect, [
+            working, status(completed, 1), task(completed, 2),
+        ]).ok
+        assert evaluate_stream(expect, [
+            working, artifact(1, text='early'), status(completed, 2), task(completed, 3),
+        ]).ok
 
     def test_the_raw_sse_test_asserts_on_the_envelope(self, suite):
         """`JSONRPC-SSE-001` — `each_event: {jsonrpc: "2.0"}`, unwrapped."""

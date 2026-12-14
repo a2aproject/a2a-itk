@@ -137,14 +137,23 @@ def check_ordering(events: Sequence[StreamedEvent]) -> AssertionResult:
     calls illegal would fail a conforming SUT. Resolving the ambiguity is a
     question for the spec, not something to guess at in a runner.
 
-    Enforced, then: nothing may transition *to* `SUBMITTED`, nothing may follow
-    a terminal state, and a state may repeat.
+    Nothing may transition *to* `SUBMITTED`. A state may repeat, including in
+    a final Task snapshot, but a new state or artifact update cannot follow
+    a terminal state (A2A §11.7).
     """
     result = AssertionResult()
     previous: str | None = None
     previous_index = -1
 
     for event in events:
+        if previous in TERMINAL_STATES and event.kind == 'artifact_update':
+            result += _fail(
+                f'events[{event.index}].artifact_update', 'ordering',
+                'no artifact update after a terminal state', event.kind,
+                f'event {event.index} is an artifact update after terminal '
+                f'{previous} at event {previous_index}',
+            )
+            continue
         state = event.state()
         if state is None:
             continue
