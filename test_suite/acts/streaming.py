@@ -64,7 +64,7 @@ EVENT_KINDS: Final[frozenset[str]] = frozenset(DISCRIMINATORS.values())
 
 SUBMITTED: Final = 'TASK_STATE_SUBMITTED'
 
-#: §7.1. A terminal state is final; nothing may follow it.
+#: §7.1. A terminal state cannot change.
 TERMINAL_STATES: Final[frozenset[str]] = frozenset({
     'TASK_STATE_COMPLETED',
     'TASK_STATE_FAILED',
@@ -137,42 +137,48 @@ def check_ordering(events: Sequence[StreamedEvent]) -> AssertionResult:
     calls illegal would fail a conforming SUT. Resolving the ambiguity is a
     question for the spec, not something to guess at in a runner.
 
-    Nothing may transition *to* `SUBMITTED`. A state may repeat, including in
-    a final Task snapshot, but a new state or artifact update cannot follow
-    a terminal state (A2A §11.7).
+    Nothing may transition *to* `SUBMITTED`, and a state may repeat. Send
+    Streaming Message and Subscribe to Task require the stream to close at a
+    terminal state (A2A §§3.1.2, 3.1.6). The server may resend a final task
+    snapshot before closing (§11.7), so only a `task` in that same terminal
+    state may follow.
     """
     result = AssertionResult()
     previous: str | None = None
     previous_index = -1
 
     for event in events:
-        if previous in TERMINAL_STATES and event.kind == 'artifact_update':
-            result += _fail(
-                f'events[{event.index}].artifact_update', 'ordering',
-                'no artifact update after a terminal state', event.kind,
-                f'event {event.index} is an artifact update after terminal '
-                f'{previous} at event {previous_index}',
-            )
-            continue
         state = event.state()
-        if state is None:
-            continue
-        if previous is not None and state != previous:
-            path = f'events[{event.index}].status.state'
-            if state == SUBMITTED:
+        if previous in TERMINAL_STATES:
+            if event.kind != 'task':
+                kind = event.kind or 'unknown event'
+                path = f'events[{event.index}]'
+                if event.kind:
+                    path += f'.{event.kind}'
                 result += _fail(
-                    path, 'ordering', f'not {SUBMITTED}', state,
-                    f'event {event.index} moves back to {SUBMITTED} from '
-                    f'{previous} at event {previous_index}; it is only an '
-                    f'initial state',
+                    path, 'ordering', 'a final task snapshot', kind,
+                    f'event {event.index} ({kind}) follows terminal {previous} '
+                    f'at event {previous_index}. Only a final task snapshot '
+                    f'in the same state may follow.',
                 )
-            elif previous in TERMINAL_STATES:
+            elif state != previous:
                 result += _fail(
-                    path, 'ordering', 'no event after a terminal state', state,
-                    f'event {event.index} is {state} after terminal '
+                    f'events[{event.index}].status.state', 'ordering', previous, state,
+                    f'task snapshot at event {event.index} must match terminal '
                     f'{previous} at event {previous_index}',
                 )
+            continue
+        if state is None:
+            continue
         if state != previous:
+            if previous is not None and state == SUBMITTED:
+                result += _fail(
+                    f'events[{event.index}].status.state', 'ordering',
+                    f'not {SUBMITTED}', state,
+                    f'event {event.index} moves back to {SUBMITTED} from '
+                    f'{previous} at event {previous_index}. It is only an '
+                    f'initial state.',
+                )
             result += AssertionResult(checks=1)
         previous, previous_index = state, event.index
 

@@ -164,16 +164,12 @@ class TestOrdering:
         assert not result.ok
         assert 'initial state' in result.first.message
 
-    def test_anything_after_a_terminal_state_fails(self):
-        events = [status('TASK_STATE_COMPLETED', 0), status('TASK_STATE_WORKING', 1)]
-        result = check_ordering(events)
-        assert not result.ok
-        assert 'terminal' in result.first.message
-
     @pytest.mark.parametrize('terminal', sorted(TERMINAL_STATES))
     def test_every_terminal_state_is_final(self, terminal):
         events = [status(terminal, 0), status('TASK_STATE_WORKING', 1)]
-        assert not check_ordering(events).ok
+        result = check_ordering(events)
+        assert not result.ok
+        assert terminal in result.first.message
 
     @pytest.mark.parametrize('terminal', sorted(TERMINAL_STATES))
     def test_artifact_after_terminal_state_fails(self, terminal):
@@ -182,6 +178,44 @@ class TestOrdering:
         assert result.first.operator == 'ordering'
         assert result.first.path == 'events[1].artifact_update'
         assert terminal in result.first.message
+
+    @pytest.mark.parametrize(
+        ('late', 'path'),
+        [
+            pytest.param(
+                status('TASK_STATE_COMPLETED', 1), 'events[1].status_update',
+                id='repeated terminal status',
+            ),
+            pytest.param(
+                normalize({'message': {'messageId': 'm', 'parts': []}}, 1),
+                'events[1].message', id='message',
+            ),
+            pytest.param(
+                normalize({'somethingNew': {'taskId': 'T1'}}, 1),
+                'events[1]', id='unknown kind',
+            ),
+            pytest.param(
+                task('TASK_STATE_FAILED', 1), 'events[1].status.state',
+                id='different terminal state',
+            ),
+            pytest.param(
+                normalize({'task': {'id': 'T1'}}, 1), 'events[1].status.state',
+                id='snapshot without a state',
+            ),
+        ],
+    )
+    def test_only_a_matching_task_snapshot_may_follow_a_terminal_state(self, late, path):
+        result = check_ordering([status('TASK_STATE_COMPLETED', 0), late])
+        assert not result.ok
+        assert result.first.operator == 'ordering'
+        assert result.first.path == path
+        assert 'TASK_STATE_COMPLETED' in result.first.message
+
+    def test_a_final_snapshot_may_be_repeated(self):
+        terminal = 'TASK_STATE_COMPLETED'
+        assert check_ordering([
+            status(terminal, 0), task(terminal, 1), task(terminal, 2),
+        ]).ok
 
     def test_input_required_back_to_working_is_legal(self):
         events = [
