@@ -39,7 +39,7 @@ from acts_runner import (
 from test_suite.acts import LoadedSuite, load_suite
 from test_suite.acts.runner import UNSATISFIABLE, Outcome, TestResult
 from test_suite.acts.schema import Level, TransportBinding
-from tests.acts_fake_agent import SERVED_CASES
+from tests.mock_agent import SERVED_CASES
 
 
 MANIFEST = (
