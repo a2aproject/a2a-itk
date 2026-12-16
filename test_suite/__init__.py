@@ -15,7 +15,7 @@ _RESUBSCRIBE = ('resubscribe', 'resubscribe_from_generation')
 
 #: Behaviors that only a call made at A2A 1.1 or later can carry out. On an
 #: older call they are `send_message`.
-_SINCE_1_1 = ('user_artifacts', 'long_poll')
+_SINCE_1_1 = ('user_artifacts', 'long_poll', 'multi_turn')
 
 #: What the called agent says when it has received a client-written artifact.
 _ARTIFACT_RECEIVED_TOKEN = 'artifact-received'  # noqa: S105
@@ -29,6 +29,10 @@ _LONG_POLL_TOKEN = 'long-poll:'  # noqa: S105
 #: instruction, so that a long poll has something to wait for. The holds of
 #: a traversal add up, one per hop, within the scenario's deadline.
 _LONG_POLL_HOLD_MS = 200
+
+#: What a calling agent says when the called agent refused an answer that
+#: named an outdated generation.
+_GENERATION_MISMATCH_TOKEN = 'generation-mismatch:ok'  # noqa: S105
 
 
 def _own_response(instruction: instruction_pb2.Instruction) -> instruction_pb2.ReturnResponse:
@@ -271,8 +275,9 @@ def _traversal_to_instruction(  # noqa: PLR0913
         elif behavior == 'send_message' or (
             behavior in _SINCE_1_1 and not since_1_1(version)
         ):
-            # Client-written artifacts and long polls are A2A 1.1. A call
-            # made at an older version sends the message alone.
+            # Client-written artifacts, long polls and answers that name a
+            # generation are A2A 1.1. A call made at an older version sends
+            # the message alone.
             call_step.call_agent.send_message.CopyFrom(
                 instruction_pb2.SendMessageBehavior()
             )
@@ -288,6 +293,15 @@ def _traversal_to_instruction(  # noqa: PLR0913
             call_step.call_agent.streaming = False
             _own_response(call_step.call_agent.instruction).hold_ms = _LONG_POLL_HOLD_MS
             behavior_tokens.append(_LONG_POLL_TOKEN)
+        elif behavior == 'multi_turn':
+            # The called agent asks for input before it carries out the
+            # instruction. The call streams until it does, which is how it
+            # sees the generation to answer at, then first answers at an
+            # older one, which has to be refused.
+            call_step.call_agent.multi_turn.stale_attempt = True
+            call_step.call_agent.streaming = True
+            _own_response(call_step.call_agent.instruction).await_input = True
+            behavior_tokens.append(_GENERATION_MISMATCH_TOKEN)
         elif behavior in _RESUBSCRIBE:
             call_step.call_agent.resubscribe.CopyFrom(
                 instruction_pb2.ResubscribeBehavior()
@@ -331,7 +345,10 @@ def create_test_suite(  # noqa: PLR0913
     ``artifact-received:<text>``. With ``long_poll`` it sends with
     ``returnImmediately`` and polls the task until it finishes, the called
     agent holds the task in WORKING first, and the calling agent is expected
-    to say ``long-poll:<generation>``. With either, a call made at an older
+    to say ``long-poll:<generation>``. With ``multi_turn`` it streams until
+    the called agent asks for input, which it does first, answers once at an
+    outdated generation and then at the right one, and is expected to say
+    ``generation-mismatch:ok``. With any of these, a call made at an older
     version is a plain send.
 
     Args:
@@ -344,8 +361,8 @@ def create_test_suite(  # noqa: PLR0913
         streaming: Whether hops stream.
         behavior: What each hop asks the next agent to do: ``send_message``,
             ``push_notification``, ``resubscribe``,
-            ``resubscribe_from_generation``, ``user_artifacts`` or
-            ``long_poll``.
+            ``resubscribe_from_generation``, ``user_artifacts``,
+            ``long_poll`` or ``multi_turn``.
         notification_server_url: Where push notifications are POSTed.
         hop_protocol_version: The A2A version every call is made at, for the
             agents that speak A2A 1.1. ``None`` leaves each call to the

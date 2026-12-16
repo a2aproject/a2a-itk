@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import re
 import types
 import uuid
@@ -779,6 +780,108 @@ class TestLongPoll:
                 agent._rpc = send_and_wait
 
         assert not traverse('long_poll', versions=NEWER, customize=blocking)
+
+
+def ignoring_generations(agents: dict[str, MockAgent]) -> None:
+    """Make every agent accept an answer whatever generation it names.
+
+    An agent that checks the generation only when it is the current one, and
+    accepts an older one, fails the traversal the same way.
+    """
+    for agent in agents.values():
+        accept = agent._accept
+
+        def without_the_check(request, version, *, accept=accept):
+            request.configuration.ClearField('if_generation_match')
+            return accept(request, version)
+
+        agent._accept = without_the_check
+
+
+class TestMultiTurn:
+    """The agent called at A2A 1.1 asks for input first. The calling agent
+    answers once at an outdated generation, which is refused, and then at the
+    generation it saw last."""
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_traversal_among_newer_agents_passes(self, streaming):
+        assert traverse('multi_turn', streaming=streaming, versions=NEWER)
+
+    def test_every_call_at_1_1_answers_twice_naming_a_generation(self):
+        sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        assert traverse('multi_turn', versions=MIXED, sent=sent)
+        answers = {
+            agent: [
+                p['configuration']['ifGenerationMatch']
+                for p in sent[agent].get('SendMessage', [])
+                if 'ifGenerationMatch' in p.get('configuration', {})
+            ]
+            for agent in MIXED
+        }
+        # Every call at 1.1 sends two answers: an outdated one, then one at
+        # the generation the task is at. Only the two newer agents are
+        # called at 1.1.
+        for agent in ('current', 'python_v11'):
+            generations = [int(g) for g in answers[agent]]
+            assert generations
+            assert len(generations) % 2 == 0
+            pairs = zip(generations[::2], generations[1::2], strict=True)
+            assert all(stale == right - 1 for stale, right in pairs)
+        assert answers['ts_v10'] == []
+
+    def test_the_task_asks_for_input_before_it_is_carried_out(self):
+        states: list[str] = []
+
+        def recording(agents: dict[str, MockAgent]) -> None:
+            agent = agents['python_v11']
+            set_status = agent._set_status
+
+            def record_and_set(record, state, text=''):
+                states.append(pb.TaskState.Name(state))
+                set_status(record, state, text)
+
+            agent._set_status = record_and_set
+
+        assert traverse('multi_turn', versions=MIXED, customize=recording)
+        # Called once at 1.1, where it asks for input, and once at 1.0.
+        assert 'TASK_STATE_INPUT_REQUIRED' in states
+        first = states.index('TASK_STATE_INPUT_REQUIRED')
+        assert states[first:first + 3] == [
+            'TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_WORKING', 'TASK_STATE_COMPLETED'
+        ]
+
+    def test_an_agent_that_ignores_the_generation_is_caught(self, caplog):
+        """Accepting the outdated answer fails the caller's task, and with it
+        the reply of every agent before it."""
+        caplog.set_level(logging.INFO, logger='testlib')
+        assert not traverse('multi_turn', versions=NEWER, customize=ignoring_generations)
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        assert 'generation-mismatch:ok' in failure
+        assert 'was not refused with a generation mismatch' in caplog.text
+
+    def test_a_caller_that_does_not_report_the_refusal_is_caught(self, caplog):
+        def silent(agents: dict[str, MockAgent]) -> None:
+            agent = agents['python_v10']
+            answer = agent._send_and_answer
+
+            async def without_the_report(*args, answer=answer, **kwargs):
+                said = await answer(*args, **kwargs)
+                return [t for t in said if t != 'generation-mismatch:ok']
+
+            agent._send_and_answer = without_the_report
+
+        caplog.set_level(logging.ERROR, logger='testlib')
+        assert not traverse('multi_turn', versions=NEWER, customize=silent)
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        # That agent makes two calls at 1.1, and both of its reports are
+        # missing; the other agents' reports do not stand in for them.
+        assert failure.count("'generation-mismatch:ok'") == 2
+
+    def test_a_callee_that_does_not_ask_for_input_fails_the_traversal(self, monkeypatch):
+        """The caller reads the stream for the request for input, and the task
+        finishes without one."""
+        monkeypatch.setattr('tests.mock_agent._awaits_input', lambda instruction: False)
+        assert not traverse('multi_turn', versions=NEWER)
 
 
 class TestATraversalThatDidNotWorkFails:

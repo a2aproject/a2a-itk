@@ -487,8 +487,8 @@ async def _execute_single_itk_test(  # noqa: PLR0913
     Args:
         sdks: List of SDK identifiers to include in the test.
         behavior: The behavior to test: 'send_message', 'push_notification',
-            'resubscribe', 'resubscribe_from_generation', 'user_artifacts' or
-            'long_poll'.
+            'resubscribe', 'resubscribe_from_generation', 'user_artifacts',
+            'long_poll' or 'multi_turn'.
         agents: Where this run's agents are listening.
         edges: Optional custom edges.
         scenario_name: Optional label for logging.
@@ -614,6 +614,7 @@ async def _execute_single_itk_test(  # noqa: PLR0913
                 'resubscribe_from_generation',
                 'user_artifacts',
                 'long_poll',
+                'multi_turn',
             ):
                 test_result = _verify_send_message(
                     result,
