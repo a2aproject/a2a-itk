@@ -9,6 +9,7 @@ the subtest path: log and return passed=False.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 
@@ -196,6 +197,83 @@ class TestTokenMatching:
     ])
     def test_said(self, token, text, said):
         assert testlib._said(token, text) is said
+
+    @pytest.mark.parametrize(('text', 'said'), [
+        ('long-poll:7', True),
+        ('x\nlong-poll:12\ny', True),
+        ('long-poll:', False),
+        ('long-poll:soon', False),
+    ])
+    def test_a_token_that_ends_in_a_colon_is_followed_by_a_number(self, text, said):
+        assert testlib._said('long-poll:', text) is said
+
+    def test_a_token_expected_once_per_hop_has_to_be_said_that_often(self):
+        expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+        once = '[a -> b (jsonrpc)]\nlong-poll:3'
+        twice = '[a -> b (jsonrpc)]\nlong-poll:3\nlong-poll:3'
+        assert testlib._missing(expected, once, [once]) == ['long-poll:']
+        assert testlib._missing(expected, twice, [twice]) == []
+        result = {'parts': [{'text': once}]}
+        assert testlib._verify_send_message(result, expected, 'S') is False
+
+    def test_a_reply_in_several_parts_is_counted_whole(self):
+        """An agent may answer with one part per step, and two hops may poll
+        to the same generation."""
+        expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+        parts = ['[a -> b (jsonrpc)]', 'long-poll:4', 'long-poll:4']
+        result = {'task': {'status': {'message': {'parts': [{'text': t} for t in parts]}}}}
+        assert testlib._verify_send_message(result, expected, 'S') is True
+
+    def test_a_reply_repeated_in_the_history_is_not_counted_twice(self):
+        """However the history splits the message into parts."""
+        expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+        status = {'role': 'ROLE_AGENT', 'parts': [{'text': '[a -> b (jsonrpc)]\nlong-poll:4'}]}
+        split = {
+            'role': 'ROLE_AGENT',
+            'parts': [{'text': '[a -> b (jsonrpc)]'}, {'text': 'long-poll:4'}],
+        }
+        result = {'task': {'status': {'message': status}, 'history': [split]}}
+        assert testlib._verify_send_message(result, expected, 'S') is False
+        result = {'task': {'status': {'message': status}, 'history': [status]}}
+        assert testlib._verify_send_message(result, expected, 'S') is False
+
+    def test_events_of_a_stream_are_counted_one_at_a_time(self):
+        """Each status event of a stream repeats what the agent said so far."""
+        expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+        events = ['[a -> b (jsonrpc)]\nlong-poll:4', '[a -> b (jsonrpc)]\nlong-poll:4']
+        result = {'status': {'message': {'parts': [{'text': '\n'.join(events)}]}}, 'events': events}
+        assert testlib._verify_send_message(result, expected, 'S') is False
+        events.append('[a -> b (jsonrpc)]\nlong-poll:4\nlong-poll:6')
+        result['events'] = events
+        assert testlib._verify_send_message(result, expected, 'S') is True
+
+    def test_a_stream_is_read_until_a_token_is_said_as_often_as_expected(self):
+        """The reader stops at the first event that says everything, and an
+        event that only repeats an earlier one does not count again."""
+        said = ['[a -> b (jsonrpc)]\nlong-poll:4', '[a -> b (jsonrpc)]\nlong-poll:4',
+                '[a -> b (jsonrpc)]\nlong-poll:4\nlong-poll:6', 'after the end']
+        body = ''.join(
+            'data: ' + json.dumps({'jsonrpc': '2.0', 'id': '1', 'result': {'statusUpdate': {
+                'taskId': 't', 'status': {'message': {'role': 'ROLE_AGENT', 'parts': [{'text': t}]}},
+            }}}) + '\n\n'
+            for t in said
+        )
+
+        async def read() -> dict:
+            client = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, text=body, headers={'Content-Type': 'text/event-stream'})
+            ))
+            expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+            result = await testlib._read_stream_response(
+                client, 'http://agent.test', {}, {}, False, expected
+            )
+            await client.aclose()
+            return result
+
+        result = asyncio.run(read())
+        assert result['events'] == said[:3]
+        expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']
+        assert testlib._verify_send_message(result, expected, 'S') is True
 
     def test_a_reply_with_a_longer_version_fails(self):
         token = '[a -> b (jsonrpc)] served:1.1'

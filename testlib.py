@@ -199,6 +199,29 @@ def _extract_response_text(result: dict) -> str:
     return ''.join(responses).strip()
 
 
+def _reply_messages(result: dict) -> list[str]:
+    """The text of each message in a reply, one string per message.
+
+    What a token expected more than once is counted in. The reply's own
+    message usually appears again as the last message of the history, so
+    counting across messages would count it twice. The events of a stream
+    read by :func:`_read_stream_response` are its messages.
+    """
+    if 'events' in result:
+        return list(result['events'])
+    task = result.get('task', result)
+    messages = [
+        result.get('message'),
+        task.get('status', {}).get('message'),
+        *(m for m in task.get('history', []) if m.get('role') in ('agent', 'ROLE_AGENT')),
+    ]
+    if 'parts' in result:
+        messages.append(result)
+    return [
+        '\n'.join(_extract_text_from_parts(m)) for m in messages if isinstance(m, dict)
+    ]
+
+
 def _extract_text_from_parts(message_data: dict) -> list[str]:
     texts = []
     if 'parts' in message_data:
@@ -259,12 +282,40 @@ def _said(token: str, text: str) -> bool:
     """Does ``text`` contain ``token``, and not only as the start of a longer one?
 
     A token that ends in a version must not run on into more digits, so
-    ``served:1.1`` is not found in ``served:1.10``. No other token ends in a
-    digit, and those are found as plain substrings.
+    ``served:1.1`` is not found in ``served:1.10``. A token that ends in `:`
+    stands for a value the harness cannot know in advance, and is found
+    followed by a number. Every other token is found as a plain substring.
     """
+    return _times_said(token, text) > 0
+
+
+def _times_said(token: str, text: str) -> int:
+    """How many times ``text`` says ``token``, matched as :func:`_said` does."""
+    if token.endswith(':'):
+        return len(re.findall(re.escape(token) + r'[0-9]+', text))
     if not token[-1:].isdigit():
-        return token in text
-    return re.search(re.escape(token) + r'(?![0-9])', text) is not None
+        return text.count(token)
+    return len(re.findall(re.escape(token) + r'(?![0-9])', text))
+
+
+def _missing(expected: list[str], text: str, messages: list[str]) -> list[str]:
+    """The expected tokens the reply does not say.
+
+    A token expected once has to appear somewhere in ``text``, the whole
+    reply. A token expected more than once, one for each hop that says it,
+    has to be said that many times within one of ``messages``: one agent
+    saying it does not stand in for the others, and a message that a reply
+    repeats is not counted twice.
+    """
+    missing = []
+    for token in dict.fromkeys(expected):
+        wanted = expected.count(token)
+        if wanted == 1:
+            said = 1 if _said(token, text) else 0
+        else:
+            said = max((_times_said(token, m) for m in messages), default=0)
+        missing += [token] * max(wanted - said, 0)
+    return missing
 
 
 def _verify_send_message(
@@ -276,7 +327,7 @@ def _verify_send_message(
 
     logger.info('Test Result for %s: %s', label, full_response)
 
-    missing = [token for token in expected_end_tokens if not _said(token, full_response)]
+    missing = _missing(expected_end_tokens, full_response, _reply_messages(result))
     if not missing:
         logger.info('--- INTEGRATION TEST PASSED: %s ---', label)
         return True
@@ -385,9 +436,7 @@ async def _read_stream_response(
 
                     # Check if traversal completed!
                     joined_text = '\n'.join(collected_text)
-                    if all(
-                        _said(token, joined_text) for token in expected_end_tokens
-                    ):
+                    if not _missing(expected_end_tokens, joined_text, collected_text):
                         logger.info(
                             'Found all expected tokens in stream, breaking.'
                         )
@@ -396,7 +445,8 @@ async def _read_stream_response(
                 logger.debug('Failed to parse SSE data', exc_info=True)
 
     return {
-        'status': {'message': {'parts': [{'text': '\n'.join(collected_text)}]}}
+        'status': {'message': {'parts': [{'text': '\n'.join(collected_text)}]}},
+        'events': collected_text,
     }
 
 
@@ -437,7 +487,8 @@ async def _execute_single_itk_test(  # noqa: PLR0913
     Args:
         sdks: List of SDK identifiers to include in the test.
         behavior: The behavior to test: 'send_message', 'push_notification',
-            'resubscribe', 'resubscribe_from_generation' or 'user_artifacts'.
+            'resubscribe', 'resubscribe_from_generation', 'user_artifacts' or
+            'long_poll'.
         agents: Where this run's agents are listening.
         edges: Optional custom edges.
         scenario_name: Optional label for logging.
@@ -558,7 +609,12 @@ async def _execute_single_itk_test(  # noqa: PLR0913
                 test_result = _verify_send_message(
                     result, expected_end_tokens, label
                 )
-            elif behavior in ('resubscribe', 'resubscribe_from_generation', 'user_artifacts'):
+            elif behavior in (
+                'resubscribe',
+                'resubscribe_from_generation',
+                'user_artifacts',
+                'long_poll',
+            ):
                 test_result = _verify_send_message(
                     result,
                     expected_end_tokens,
