@@ -33,7 +33,7 @@ Push notifications and task resubscription are tested the same way, with the age
 | agent identifier | An `<sdk>_<line>` pair such as `python_v10` or `go_v03`, with an optional `_N` suffix for a second instance (`ts_v10_2`) |
 | line | A version line: `v10` is the SDK's `main` (A2A 1.0), `v03` is a tagged A2A 0.3 release with the ITK agent grafted on |
 | transport | `jsonrpc`, `grpc` or `http_json` |
-| behavior | What each hop asks the next agent to do: `send_message`, `push_notification` or `resubscribe` |
+| behavior | What each hop asks the next agent to do: `send_message`, `push_notification` or `resubscribe`, and for A2A 1.1 `resubscribe_from_generation`, `user_artifacts`, `long_poll`, `multi_turn` or `live_message` |
 | topology | `star`, `chain`, `euler` (complete digraph), or an explicit edge list |
 | scenario | One named graph plus transport, behavior and streaming flag. One pass/fail result |
 | tier | `pr` or `nightly` - which CI run a scenario belongs to |

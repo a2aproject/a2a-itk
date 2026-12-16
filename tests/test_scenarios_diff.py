@@ -18,11 +18,17 @@ from test_suite.launcher.matrix import Matrix
 from test_suite.scenarios.exclusions import KnownFailures
 from test_suite.scenarios.loader import load_file, parse_tests
 from test_suite.scenarios.resolver import resolve
+from test_suite.scenarios.schema import Behavior
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED_PR = ROOT / 'scenarios' / 'traversal' / 'pr.yaml'
 SHARED_NIGHTLY = ROOT / 'scenarios' / 'traversal' / 'nightly.yaml'
+
+#: The behaviors that need A2A 1.1 at both ends of a call.
+_V11_BEHAVIORS = {
+    'resubscribe_from_generation', 'live_message', 'user_artifacts', 'multi_turn', 'long_poll',
+}
 
 # The five SDK checkouts live beside a2a-itk in a dev tree, but not in CI.
 SDK_ROOT = ROOT.parent
@@ -308,8 +314,9 @@ class TestSharedSetsAt11:
         assert now
 
     def test_a_v11_line_joins_an_older_sdks_nightly_but_not_its_pr_stars(self):
-        """`peers: all` picks it up, as for any new line; the PR stars name
-        their peers, and own lines are held back until the SUT speaks 1.1."""
+        """`peers: all` picks it up, as for any new line. The PR stars that
+        name their peers leave it out, own lines are held back until the SUT
+        speaks 1.1, and the 1.1 stars need a SUT that speaks 1.1."""
         matrix = self._with_python_v11()
         nightly = resolve(load_file(SHARED_NIGHTLY), matrix, sut_sdk='go')
         pr = resolve(load_file(SHARED_PR), matrix, sut_sdk='python')
@@ -347,16 +354,131 @@ class TestSharedSetsAt11:
             sut_sdk='go', sut_protocol_versions=self.SPEAKS_1_1,
         )
         pairs = {
-            s.name for s in scenarios
-            if 'from generation' in s.name or 'at 1.0' in s.name
+            (s.name, s.behavior) for s in scenarios
+            if s.behavior in (
+                'resubscribe_from_generation', 'multi_turn', 'long_poll',
+                'live_message', 'user_artifacts',
+            )
+            or 'at 1.0' in s.name
         }
+        assert {s.streaming for s in scenarios if s.behavior == 'multi_turn'} == {True}
         assert pairs == {
-            f'Nightly - current vs python_v11 - {what} - {t}'
-            for what in ('resubscribe from generation', 'send message at 1.0')
-            for t in ('jsonrpc', 'grpc', 'http_json')
+            *(
+                (f'Nightly - current vs python_v11 - {what} - {t}', behavior)
+                for what, behavior in (
+                    ('resubscribe from generation', 'resubscribe_from_generation'),
+                    ('live message', 'live_message'),
+                    ('multi turn', 'multi_turn'),
+                    ('long poll', 'long_poll'),
+                    ('send message at 1.0', 'send_message'),
+                )
+                for t in ('jsonrpc', 'grpc', 'http_json')
+            ),
+            *(
+                (f'Nightly - current vs python_v11 - user artifacts - {t} - {mode}',
+                 'user_artifacts')
+                for t in ('jsonrpc', 'grpc', 'http_json')
+                for mode in ('non-streaming', 'streaming')
+            ),
         }
         forced = {s.hop_protocol_version for s in scenarios if 'at 1.0' in s.name}
         assert forced == {'1.0'}
+
+    @pytest.mark.parametrize('sdk', ['python', 'go', 'ts'])
+    def test_nightly_runs_every_behavior_of_the_pr_set_against_every_peer(self, sdk):
+        """Nightly covers all of PR, one pair at a time: every behavior the PR
+        set runs, nightly runs against each peer on its own."""
+        data = yaml.safe_load((ROOT / 'matrix.yaml').read_text(encoding='utf-8'))
+        for line_sdk in ('python', 'go'):
+            data['sdks'][line_sdk]['v11'] = {
+                'repo': f'a2aproject/a2a-{line_sdk}', 'ref': 'c' * 40,
+                'protocol_versions': ['1.1', '1.0', '0.3'],
+            }
+        matrix = Matrix.from_dict(data)
+        kwargs = dict(sut_sdk=sdk, sut_protocol_versions=self.SPEAKS_1_1)
+        pr = resolve(load_file(SHARED_PR), matrix, **kwargs)
+        nightly = resolve(load_file(SHARED_NIGHTLY), matrix, **kwargs)
+
+        def pairs(scenarios):
+            found = set()
+            for s in scenarios:
+                if s.hop_protocol_version is not None or 'relay' in s.name:
+                    continue
+                for peer in s.sdks:
+                    if peer != 'current':
+                        found |= {(s.behavior, s.streaming, peer, t) for t in s.protocols}
+            return found
+
+        assert pairs(pr) <= pairs(nightly)
+
+    def test_with_a_v11_line_a_1_1_sdks_pr_set_has_a_star_for_each_1_1_behavior(self):
+        """Against the lines that speak 1.1 only: the named peers of the
+        other stars speak 1.0 and 0.3, and stay out."""
+        scenarios = resolve(
+            load_file(SHARED_PR), self._with_python_v11(),
+            sut_sdk='go', sut_protocol_versions=self.SPEAKS_1_1,
+        )
+        stars = {
+            (s.name, s.behavior, tuple(s.sdks), s.streaming) for s in scenarios
+            if s.behavior in _V11_BEHAVIORS
+        }
+        star = ('current', 'python_v11')
+        assert stars == {
+            *(
+                (f'PR - star - {what} - {t}', behavior, star, streaming)
+                for what, behavior, streaming in (
+                    ('resubscribe from generation', 'resubscribe_from_generation', True),
+                    ('live message', 'live_message', False),
+                    ('multi turn', 'multi_turn', True),
+                    ('long poll', 'long_poll', False),
+                )
+                for t in ('jsonrpc', 'grpc', 'http_json')
+            ),
+            *(
+                (f'PR - star - user artifacts - {t} - {mode}', 'user_artifacts', star,
+                 mode == 'streaming')
+                for t in ('jsonrpc', 'grpc', 'http_json')
+                for mode in ('non-streaming', 'streaming')
+            ),
+        }
+
+    def test_the_pr_set_has_a_star_for_every_behavior(self):
+        """Each behavior a scenario can name is run in the PR tier as well as
+        nightly."""
+        behaviors = {t['behavior'] for t in yaml.safe_load(SHARED_PR.read_text())['tests']}
+        assert behaviors == {b.value for b in Behavior}
+
+    def test_the_sdks_own_v11_line_joins_a_1_1_star_once(self):
+        """The 1.1 stars take every line that speaks 1.1, the SUT's own SDK
+        included, and each only once."""
+        data = yaml.safe_load((ROOT / 'matrix.yaml').read_text(encoding='utf-8'))
+        for sdk in ('python', 'go'):
+            data['sdks'][sdk]['v11'] = {
+                'repo': f'a2aproject/a2a-{sdk}', 'ref': 'c' * 40,
+                'protocol_versions': ['1.1', '1.0', '0.3'],
+            }
+        scenarios = resolve(
+            load_file(SHARED_PR), Matrix.from_dict(data),
+            sut_sdk='python', sut_protocol_versions=self.SPEAKS_1_1,
+        )
+        stars = {tuple(s.sdks) for s in scenarios if s.behavior == 'live_message'}
+        assert stars == {('current', 'go_v11', 'python_v11')}
+
+    @pytest.mark.parametrize('path', [SHARED_PR, SHARED_NIGHTLY])
+    def test_with_a_v11_line_an_sdk_that_speaks_1_0_runs_none_of_them(self, path):
+        scenarios = resolve(load_file(path), self._with_python_v11(), sut_sdk='go')
+        assert scenarios
+        assert not {s.behavior for s in scenarios} & _V11_BEHAVIORS
+
+    @pytest.mark.parametrize('path', [SHARED_PR, SHARED_NIGHTLY])
+    def test_without_a_v11_line_the_new_behaviors_resolve_to_nothing(self, path):
+        """Even for a SUT that speaks 1.1: no peer speaks it with it yet."""
+        scenarios = resolve(
+            load_file(path), Matrix.from_default(),
+            sut_sdk='go', sut_protocol_versions=self.SPEAKS_1_1,
+        )
+        assert scenarios
+        assert not {s.behavior for s in scenarios} & _V11_BEHAVIORS
 
     @pytest.mark.parametrize(('sut_versions', 'has_v11'), [
         (None, False),
