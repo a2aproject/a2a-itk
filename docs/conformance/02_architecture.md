@@ -106,7 +106,7 @@ Every abstract operation carries `A2A-Version` set to the run version (section 1
 
 `events` in `expect_webhook` names individual deliveries, in the forms `expect_stream.events` uses, and makes the step read on until they have arrived. An entry with `match: any_position` is waited for until a delivery matches it; an entry at a position is waited for until that many deliveries have arrived, and is then decided. An entry that is decided and does not hold fails the step at once, without waiting for the others. A webhook step without `events` stops at `min_count`, which is usually the first delivery, so a test of what is delivered later, or of a kind that must never be delivered, names in `events` a delivery that comes after it, such as the one that reports the task completed.
 
-The receiver stores `task`, `statusUpdate`, `artifactUpdate` and `messageUpdate` payloads. It still refuses a `message` payload, so a webhook step never sees a delivery of that kind.
+The receiver stores every kind of A2A 1.x payload: `task`, `statusUpdate`, `artifactUpdate`, `messageUpdate` and `message`, under the task the payload names. Of A2A 0.3 payloads it stores a task, a status update and an artifact update. A payload that names no task is refused. With each delivery it records the kind and, for a payload that carries one, the task generation.
 
 `send_live_message`, the two-way exchange A2A 1.1 adds, is in the wire map. A client step can name it, and a [live step](#live-exchanges) drives it. An operation step cannot name it, because such a step sends one request and reads one response.
 

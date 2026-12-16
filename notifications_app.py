@@ -16,29 +16,62 @@ class Notification(BaseModel):
     event: dict[str, Any]
     token: str | None = None
     headers: dict[str, str] = {}
+    #: What the payload is: the name of its one member for A2A 1.x, such as
+    #: `statusUpdate`, or its `kind` for A2A 0.3, such as `status-update`.
+    kind: str | None = None
+    #: The task generation the payload carries, from A2A 1.1. `None` when it
+    #: carries none, such as a message, an A2A 1.0 payload or an A2A 0.3 one.
+    generation: int | None = None
 
 
 #: Where a payload of each kind names its task. An A2A 1.x payload is a
 #: StreamResponse: one member, named for the kind. `messageUpdate` is the kind
-#: A2A 1.1 added.
-#:
-#: A2A also delivers `message`, and that is refused: the conformance test of
-#: the payload format, `PUSH-DELIV-003`, does not accept one.
+#: A2A 1.1 added. A `message` is stored under the task it names; one that
+#: names no task is refused, as any payload that names none is.
 _TASK_ID_FIELD_V1 = {
     'task': 'id',
     'statusUpdate': 'taskId',
     'artifactUpdate': 'taskId',
     'messageUpdate': 'taskId',
+    'message': 'taskId',
 }
+
+
+def _kind_v1(data: dict) -> str | None:
+    """The kind of an A2A 1.x payload: the name of its one member."""
+    for kind in _TASK_ID_FIELD_V1:
+        if isinstance(data.get(kind), dict):
+            return kind
+    return None
 
 
 def _extract_task_id_v1(data: dict) -> str | None:
     # Handles A2A 1.x payloads
-    for kind, field in _TASK_ID_FIELD_V1.items():
-        if isinstance(data.get(kind), dict):
-            task_id = data[kind].get(field)
-            # Notifications are stored and read by the id as a string.
-            return task_id if isinstance(task_id, str) else None
+    kind = _kind_v1(data)
+    if kind is None:
+        return None
+    task_id = data[kind].get(_TASK_ID_FIELD_V1[kind])
+    # Notifications are stored and read by the id as a string.
+    return task_id if isinstance(task_id, str) else None
+
+
+def _generation_v1(data: dict) -> int | None:
+    """The task generation an A2A 1.x payload carries, if it carries one.
+
+    A generation is a 64-bit integer, which JSON writes as a string. A value
+    that is not one is recorded as no generation: the receiver only records
+    it, and a delivery is not refused for it.
+    """
+    kind = _kind_v1(data)
+    if kind is None:
+        return None
+    generation = data[kind].get('generation')
+    if isinstance(generation, str):
+        if not (generation.isascii() and generation.isdigit() and len(generation) <= 19):
+            return None
+        generation = int(generation)
+    if isinstance(generation, int) and not isinstance(generation, bool):
+        return generation if 0 <= generation < 2**63 else None
     return None
 
 
@@ -101,8 +134,12 @@ def create_notifications_app() -> FastAPI:
                 )
 
             task_id = _extract_task_id_v1(json_data)
+            kind = _kind_v1(json_data)
+            generation = _generation_v1(json_data)
             if not task_id:
                 task_id = _extract_task_id_v03(json_data)
+                kind = json_data.get('kind') if task_id else None
+                generation = None
 
             if not task_id:
                 logger.error(
@@ -127,6 +164,8 @@ def create_notifications_app() -> FastAPI:
                     event=event_to_store,
                     token=token,
                     headers={k.lower(): v for k, v in request.headers.items()},
+                    kind=kind,
+                    generation=generation,
                 )
             )
         return {
