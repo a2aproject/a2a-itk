@@ -278,13 +278,22 @@ async def read_push_notifications(
     return responses
 
 
+#: What follows a token that ends in `:`, which stands for a value the
+#: harness cannot know in advance: a generation, or the code of a refusal.
+_VALUE_AFTER = {
+    'long-poll:': r'[0-9]+',
+    'stream-error:': r'[A-Z][A-Z_]*(?![A-Za-z0-9_])',
+}
+
+
 def _said(token: str, text: str) -> bool:
     """Does ``text`` contain ``token``, and not only as the start of a longer one?
 
     A token that ends in a version must not run on into more digits, so
     ``served:1.1`` is not found in ``served:1.10``. A token that ends in `:`
-    stands for a value the harness cannot know in advance, and is found
-    followed by a number. Every other token is found as a plain substring.
+    is found followed by its value: digits for ``long-poll:``, a status name
+    such as ``INVALID_ARGUMENT`` for ``stream-error:``. Every other token is
+    found as a plain substring.
     """
     return _times_said(token, text) > 0
 
@@ -292,7 +301,7 @@ def _said(token: str, text: str) -> bool:
 def _times_said(token: str, text: str) -> int:
     """How many times ``text`` says ``token``, matched as :func:`_said` does."""
     if token.endswith(':'):
-        return len(re.findall(re.escape(token) + r'[0-9]+', text))
+        return len(re.findall(re.escape(token) + _VALUE_AFTER[token], text))
     if not token[-1:].isdigit():
         return text.count(token)
     return len(re.findall(re.escape(token) + r'(?![0-9])', text))
@@ -488,7 +497,7 @@ async def _execute_single_itk_test(  # noqa: PLR0913
         sdks: List of SDK identifiers to include in the test.
         behavior: The behavior to test: 'send_message', 'push_notification',
             'resubscribe', 'resubscribe_from_generation', 'user_artifacts',
-            'long_poll' or 'multi_turn'.
+            'long_poll', 'multi_turn' or 'live_message'.
         agents: Where this run's agents are listening.
         edges: Optional custom edges.
         scenario_name: Optional label for logging.
@@ -615,6 +624,7 @@ async def _execute_single_itk_test(  # noqa: PLR0913
                 'user_artifacts',
                 'long_poll',
                 'multi_turn',
+                'live_message',
             ):
                 test_result = _verify_send_message(
                     result,

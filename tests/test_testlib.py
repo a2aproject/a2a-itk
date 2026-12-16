@@ -203,9 +203,21 @@ class TestTokenMatching:
         ('x\nlong-poll:12\ny', True),
         ('long-poll:', False),
         ('long-poll:soon', False),
+        ('long-poll:OK', False),
     ])
     def test_a_token_that_ends_in_a_colon_is_followed_by_a_number(self, text, said):
         assert testlib._said('long-poll:', text) is said
+
+    @pytest.mark.parametrize(('text', 'said'), [
+        ('stream-error:INVALID_ARGUMENT', True),
+        ('stream-error:NOT_FOUND\n', True),
+        ('stream-error:', False),
+        ('stream-error:invalid', False),
+        ('stream-error:Invalid', False),
+        ('stream-error:42', False),
+    ])
+    def test_a_token_that_ends_in_a_colon_may_be_followed_by_a_status_name(self, text, said):
+        assert testlib._said('stream-error:', text) is said
 
     def test_a_token_expected_once_per_hop_has_to_be_said_that_often(self):
         expected = ['[a -> b (jsonrpc)]', 'long-poll:', 'long-poll:']

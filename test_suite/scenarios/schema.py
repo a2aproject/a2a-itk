@@ -56,6 +56,7 @@ class Behavior(str, enum.Enum):
     USER_ARTIFACTS = 'user_artifacts'
     LONG_POLL = 'long_poll'
     MULTI_TURN = 'multi_turn'
+    LIVE_MESSAGE = 'live_message'
 
 
 class Expand(str, enum.Enum):
