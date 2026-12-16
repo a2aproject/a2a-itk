@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import re
 import types
 import uuid
 from collections.abc import Callable
@@ -585,6 +586,107 @@ class TestWhatACallAt11Asks:
             params for agent in SDKS for params in sent[agent]['SubscribeToTask']
             if 'lastSeenGeneration' in params
         ]
+
+
+#: Three agents that speak A2A 1.1.
+NEWER = dict.fromkeys(SDKS, ('1.0', '1.1'))
+
+
+def ignoring_artifacts(*names: str) -> Callable[[dict[str, MockAgent]], None]:
+    """Make the named agents drop every client-written artifact they are sent."""
+
+    def customize(agents: dict[str, MockAgent]) -> None:
+        for name in names:
+            agent = agents[name]
+            accept = agent._accept
+
+            def without_artifacts(request, version, *, accept=accept):
+                request.ClearField('artifact_updates')
+                return accept(request, version)
+
+            agent._accept = without_artifacts
+
+    return customize
+
+
+class TestUserArtifacts:
+    """A call made at A2A 1.1 sends one client-written artifact, and the
+    agent it calls says it received it."""
+
+    @pytest.mark.parametrize('streaming', [False, True])
+    def test_a_traversal_among_newer_agents_passes(self, streaming):
+        assert traverse('user_artifacts', streaming=streaming, versions=NEWER)
+
+    def test_every_call_sends_one_artifact_the_server_places(self):
+        sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        assert traverse('user_artifacts', versions=NEWER, sent=sent)
+        # The harness opens the traversal with no artifact; every call an
+        # agent makes carries one, with no task and no generation of its own.
+        updates = [
+            params.get('artifactUpdates', [])
+            for agent in SDKS for params in sent[agent]['SendMessage']
+        ]
+        assert sorted(len(u) for u in updates) == [0] + [1] * 6
+        for [update] in (u for u in updates if u):
+            assert set(update) == {'artifact'}
+            assert update['artifact']['parts'][0]['text'].endswith('/jsonrpc')
+
+    def test_only_calls_made_at_1_1_send_one(self):
+        sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        assert traverse('user_artifacts', versions=MIXED, sent=sent)
+        carrying = {
+            agent: sorted(bool(p.get('artifactUpdates')) for p in sent[agent]['SendMessage'])
+            for agent in MIXED
+        }
+        # The two newer agents call each other at 1.1, and every call to or
+        # from the older agent is made at 1.0.
+        assert carrying == {
+            'current': [False, False, True],
+            'python_v11': [False, True],
+            'ts_v10': [False, False],
+        }
+
+    def test_the_artifact_is_stored_as_written_by_the_client(self):
+        roles: list[str] = []
+
+        def recording(agents: dict[str, MockAgent]) -> None:
+            agent = agents['python_v11']
+            add = agent._add_artifact
+
+            def add_and_record(record, chunk, **kwargs):
+                add(record, chunk, **kwargs)
+                roles.append(pb.Role.Name(record.task.artifacts[-1].role))
+
+            agent._add_artifact = add_and_record
+
+        assert traverse('user_artifacts', versions=MIXED, customize=recording)
+        assert roles == ['ROLE_USER']
+
+    def test_an_agent_that_ignores_the_artifact_is_caught(self, caplog):
+        assert not traverse(
+            'user_artifacts', versions=NEWER, customize=ignoring_artifacts('ts_v10')
+        )
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        assert 'artifact-received:current->ts_v10/jsonrpc' in failure
+
+    def test_one_agent_cannot_answer_for_the_others(self, caplog):
+        """Each hop's artifact names the hop, so an agent that acknowledges
+        its own does not make up for one that did not."""
+        assert not traverse(
+            'user_artifacts', versions=NEWER, customize=ignoring_artifacts('python_v10')
+        )
+        [failure] = [r.message for r in caplog.records if 'tokens missing' in r.message]
+        # Exactly the two calls made to that agent.
+        assert sorted(re.findall(r'artifact-received:\S+?/jsonrpc', failure)) == [
+            'artifact-received:current->python_v10/jsonrpc',
+            'artifact-received:ts_v10->python_v10/jsonrpc',
+        ]
+
+    def test_an_agent_that_does_not_accept_artifacts_fails_the_traversal(self):
+        def refusing(agents: dict[str, MockAgent]) -> None:
+            agents['ts_v10'].reduced_capabilities = True
+
+        assert not traverse('user_artifacts', versions=NEWER, customize=refusing)
 
 
 class TestATraversalThatDidNotWorkFails:
