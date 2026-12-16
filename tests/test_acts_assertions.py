@@ -10,6 +10,7 @@ a conformance suite that does that is worse than one that fails.
 
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,9 @@ from test_suite.acts.variables import MISSING
 CORPUS = (
     Path(__file__).resolve().parent.parent / 'scenarios' / 'acts' / 'suite.acts.yaml'
 )
+
+#: An instant used by the timestamp comparisons.
+T5 = '2026-01-01T00:00:05Z'
 
 
 @pytest.fixture(scope='module')
@@ -256,6 +260,91 @@ class TestNumericOperators:
         message = evaluate(True, 'True').first.message
         assert 'should equal true, got "True"' in message
         assert 'gte' not in message
+
+
+class TestTimestampComparisons:
+    """§5.7: the ordering operators compare two RFC 3339 timestamps as instants."""
+
+    @pytest.mark.parametrize(
+        ('assertion', 'value', 'expected'),
+        [
+            # One instant, spelled with and without fractional digits.
+            ({'gte': T5, 'lte': T5}, '2026-01-01T00:00:05.000Z', True),
+            ({'gte': T5, 'lte': T5}, '2026-01-01T00:00:05.000000000Z', True),
+            # The same instant in another offset.
+            ({'gte': T5, 'lte': T5}, '2026-01-01T02:00:05+02:00', True),
+            ({'gte': T5, 'lte': T5}, '2025-12-31T23:00:05-01:00', True),
+            ({'gt': T5}, '2026-01-01T00:00:06Z', True),
+            ({'gt': T5}, T5, False),
+            ({'lt': T5}, '2026-01-01T00:00:04.999Z', True),
+            ({'lte': T5}, '2026-01-01T00:00:05.001Z', False),
+        ],
+    )
+    def test_cases(self, assertion, value, expected):
+        assert evaluate(assertion, value).ok is expected
+
+    def test_a_nanosecond_is_not_lost(self):
+        """RFC 3339 allows more fractional digits than `datetime` keeps."""
+        later = '2026-01-01T00:00:05.000000001Z'
+        assert evaluate({'gt': T5}, later).ok
+        assert not evaluate({'gte': later}, T5).ok
+
+    def test_a_native_time_value_is_compared_as_the_instant_it_holds(self):
+        """A runner that reads a protobuf message, or a client, may hold one."""
+        value = datetime.datetime(2026, 1, 1, 0, 0, 5, tzinfo=datetime.timezone.utc)
+        assert evaluate({'gte': T5, 'lte': T5}, value).ok
+
+    @pytest.mark.parametrize(
+        'value',
+        [
+            5,
+            '5',
+            'yesterday',
+            # No time zone: it names no instant.
+            '2026-01-01T00:00:05',
+            datetime.datetime(2026, 1, 1, 0, 0, 5),
+            '2026-02-30T00:00:05Z',
+            None,
+        ],
+    )
+    def test_a_timestamp_is_compared_only_with_a_timestamp(self, value):
+        assert not evaluate({'gte': T5}, value).ok
+        assert not evaluate({'lte': T5}, value).ok
+
+    @pytest.mark.parametrize(
+        ('assertion', 'value', 'expected'),
+        [
+            # Read in UTC these fall before year 1 and after year 9999.
+            ({'lt': '0001-01-01T00:00:00Z'}, '0001-01-01T00:00:00+02:00', True),
+            ({'gt': '9999-12-31T23:59:59Z'}, '9999-12-31T23:59:59-02:00', True),
+        ],
+    )
+    def test_an_instant_at_the_edge_of_the_calendar_is_compared_not_raised(
+        self, assertion, value, expected
+    ):
+        """A SUT's odd timestamp fails or passes an assertion; it must not end
+        the run."""
+        assert evaluate(assertion, value).ok is expected
+
+    def test_a_time_zone_that_names_no_offset_is_no_instant(self):
+        class Unknown(datetime.tzinfo):
+            def utcoffset(self, dt):
+                return None
+
+        value = datetime.datetime(2026, 1, 1, 0, 0, 5, tzinfo=Unknown())
+        assert not evaluate({'gte': T5}, value).ok
+
+    def test_a_number_operand_does_not_read_a_timestamp(self):
+        assert not evaluate({'gte': 0}, T5).ok
+
+    def test_a_timestamp_operand_is_this_operator(self):
+        """By the rule that tells an operator from a field, `gte: <timestamp>`
+        is a comparison, not a field named `gte`."""
+        assert _accepts('gte', T5)
+        assert not evaluate({'gte': T5}, {'gte': T5}).ok
+
+    def test_an_exact_match_does_not_convert(self):
+        assert not evaluate(T5, '2026-01-01T00:00:05.000Z').ok
 
 
 class TestCountOperators:
@@ -797,7 +886,7 @@ class TestCorpus:
                 if step.repeat:
                     evaluate_until(step.repeat.until, {})
                     seen += 1
-        assert seen == 8
+        assert seen == 14
 
     def test_every_named_assertion_evaluates(self, suite):
         seen = 0
@@ -809,7 +898,7 @@ class TestCorpus:
             for assertion in named:
                 evaluate_named(assertion, {})
                 seen += 1
-        assert seen == 22
+        assert seen == 36
 
 
 def _is_a_variable(argument):

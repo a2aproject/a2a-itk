@@ -31,6 +31,7 @@ import testlib
 from notifications_app import create_notifications_app
 from pyproto import a2a_pb2 as pb
 from pyproto import instruction_pb2
+from test_suite.acts.dispatcher.params import LIVE_REQUEST_MEMBERS
 from test_suite.agent_table import AgentEndpoint, AgentTable
 from tests.mock_agent import (
     INSTRUCTION_MEDIA_TYPE,
@@ -898,15 +899,16 @@ class TestLiveMessage:
         assert traverse('live_message', streaming=streaming, versions=NEWER)
 
     def test_every_call_at_1_1_is_one_exchange_of_three_requests(self):
+        LIVE_SEND = LIVE_REQUEST_MEMBERS['send_message']
         sent: dict[str, dict[str, list[dict[str, Any]]]] = {}
         assert traverse('live_message', versions=MIXED, sent=sent)
         for agent in ('current', 'python_v11'):
             requests = sent[agent]['SendLiveMessage']
-            [opening] = [r for r in requests if 'taskId' not in r['sendMessage']['message']]
-            later = [r for r in requests if 'taskId' in r['sendMessage']['message']]
+            [opening] = [r for r in requests if 'taskId' not in r[LIVE_SEND]['message']]
+            later = [r for r in requests if 'taskId' in r[LIVE_SEND]['message']]
             assert len(later) == 2
             # The later requests name the task the exchange opened.
-            assert len({r['sendMessage']['message']['taskId'] for r in later}) == 1
+            assert len({r[LIVE_SEND]['message']['taskId'] for r in later}) == 1
             assert sent[agent]['CancelTask']
         # Every call to or from the older agent is a plain send.
         assert 'SendLiveMessage' not in sent['ts_v10']
