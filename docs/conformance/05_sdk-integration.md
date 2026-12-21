@@ -56,7 +56,7 @@ A run at A2A 1.1 uses eight more. An agent needs them only once it implements 1.
 
 The exact wording is in section 11.2 of the ACTS specification as [A2A #2468](https://github.com/a2aproject/A2A/pull/2468) proposes it, and may change while that pull request is under review. The two live behaviors are used only by the live exchange tests.
 
-**The live exchange over JSON-RPC and REST.** The tests follow the open A2A pull request [#2592](https://github.com/a2aproject/A2A/pull/2592) here, which is tentative until it is merged. What they expect of an agent:
+**The live exchange over JSON-RPC and REST.** The tests follow A2A pull request [#2592](https://github.com/a2aproject/A2A/pull/2592) here. What they expect of an agent:
 
 - Every `SendLiveMessage` call (`POST /message:live` over REST) opens an exchange of its own. It is answered with an event stream that starts with the task and stays open until the task is finished.
 - Later input to the task is a `SendMessage` call (`POST /message:send` over REST) with `returnImmediately: true` whose message names the task. It is answered with the task as it is, as one JSON document and not as a stream, and its effect is delivered on the open stream.

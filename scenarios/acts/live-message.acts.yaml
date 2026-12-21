@@ -155,8 +155,7 @@ suites:
           as it stands after the message was applied and never carries task events, while the effect
           of the message arrives on the downlink. The runner fails such a call answered with an
           event stream. The A2A text states the acknowledgment without a requirement keyword, so the
-          level is should. Tentative: this follows https://github.com/a2aproject/A2A/pull/2592,
-          which is not merged yet.
+          level is should. Tentative: this follows https://github.com/a2aproject/A2A/pull/2592.
         spec_ref: "docs/specification.md#3112-send-live-message"
         level: should
         min_spec_version: "1.1"
