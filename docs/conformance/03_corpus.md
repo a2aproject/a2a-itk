@@ -54,11 +54,11 @@ A test may declare `min_spec_version` and `max_spec_version`. A run targets one 
 | --- | --- | --- |
 | Tests | 114 | 209 |
 | By level | 66 `must`, 35 `should`, 13 `may` | 119 `must`, 70 `should`, 20 `may` |
-| On JSON-RPC, gRPC, REST | 102, 89, 95 | 186, 181, 178 |
+| On JSON-RPC, gRPC, REST | 102, 89, 95 | 186, 180, 177 |
 
 A run at 1.0 takes the test ids it took before the tests for 1.1 were added, plus `CORE-LIST-004`: a requirement of A2A 1.0 that had no test, and that A2A 1.1 changed. An SDK that implements only 1.0 keeps every other result unchanged.
 
-Some tests declare a `transport:` and are graded only on that binding (28 of the tests for 1.0, 43 in all). The rest run on all three.
+Some tests declare a `transport:` and are graded only on that binding (28 of the tests for 1.0, 44 in all). The rest run on all three.
 
 The tests for 1.1, and the constructs of the test format they use, come from [#2468](https://github.com/a2aproject/A2A/pull/2468), which is still under review. They can change with it, and several are marked `tentative` in the corpus, where the A2A text they test is incomplete or has a change pending.
 

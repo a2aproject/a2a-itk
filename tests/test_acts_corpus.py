@@ -187,7 +187,7 @@ class TestWhatARunAtEachVersionTakes:
         ] == [102, 89, 95]
         assert [
             len(_in_scope(at_1_1, binding).tests) for binding in TransportBinding
-        ] == [186, 181, 178]
+        ] == [186, 180, 177]
 
     def test_a_suite_with_no_test_for_the_version_is_not_listed(self, at_1_0, at_1_1):
         assert at_1_0.suite_ids() == [
@@ -274,10 +274,10 @@ class TestCorpusShape:
         """Most tests are transport-agnostic; that is what makes one corpus
         runnable against all three bindings."""
         restricted = [e for e in corpus if e.test.transport]
-        assert len(restricted) == 43
+        assert len(restricted) == 44
         assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 187
-        assert len(corpus.for_transport(TransportBinding.GRPC)) == 182
-        assert len(corpus.for_transport(TransportBinding.REST)) == 180
+        assert len(corpus.for_transport(TransportBinding.GRPC)) == 181
+        assert len(corpus.for_transport(TransportBinding.REST)) == 179
 
     def test_the_bindings_between_them_cover_the_whole_corpus(self, corpus):
         """The three sets overlap, but nothing falls through the gaps: every
