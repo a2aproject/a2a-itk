@@ -2352,12 +2352,12 @@ def _unrelatable(
     """Why an uplink request cannot be sent on ``binding``, or ``None``.
 
     On gRPC every request is a message on the one stream of the exchange. On
-    an HTTP binding each later request is a call of its own, and A2A does not
-    say yet how a server tells which exchange such a call belongs to. Until
-    it does, the call is related to its exchange by the task its message
-    names. A request that names no task, or that is not a message, has
-    nothing to relate it, so a test that sends one has to be restricted to
-    gRPC. This is a mistake in the test, and nothing is sent.
+    an HTTP binding each later request is sent as a non-blocking
+    ``SendMessage`` call (A2A §5.9), so it must carry a ``SendMessageRequest``
+    that names an existing task (via ``message.taskId`` or
+    ``artifactUpdates[*].taskId``). A request that is not a ``send_message``
+    or names no task belongs only on gRPC. This is a mistake in the test, and
+    nothing is sent.
     """
     if binding is TransportBinding.GRPC:
         return None
@@ -2367,20 +2367,26 @@ def _unrelatable(
             kind = 'subscribe' if request.subscribe is not None else 'unrecognized'
             return (
                 f'uplink request {label} is `{kind}`. On {binding.value} a later '
-                f'request of a live exchange is a call of its own, and only a '
-                f'message that names the task of the exchange can be related '
-                f'to it; the test has to declare `transport: [grpc]`'
+                f'request of a live exchange is sent with `SendMessage`, and '
+                f'only a `send_message` request can be sent that way; the test '
+                f'has to declare `transport: [grpc]`'
             )
         message = request.send_message.get('message')
-        named = 'taskId' in request.send_message or (
-            isinstance(message, Mapping) and 'taskId' in message
+        updates = request.send_message.get('artifactUpdates')
+        named = (
+            'taskId' in request.send_message
+            or (isinstance(message, Mapping) and 'taskId' in message)
+            or (
+                isinstance(updates, list)
+                and any(isinstance(u, Mapping) and 'taskId' in u for u in updates)
+            )
         )
         if not named:
             return (
                 f'uplink request {label} names no task. On {binding.value} a '
-                f'later request of a live exchange is a call of its own, and '
-                f'the task its message names is what relates it to the '
-                f'exchange; give it `taskId`, or declare `transport: [grpc]`'
+                f'later request of a live exchange is sent with `SendMessage` '
+                f'and must name an existing task; give it `taskId`, or declare '
+                f'`transport: [grpc]`'
             )
     return None
 

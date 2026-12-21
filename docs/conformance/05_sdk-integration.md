@@ -56,11 +56,11 @@ A run at A2A 1.1 uses eight more. An agent needs them only once it implements 1.
 
 The exact wording is in section 11.2 of the ACTS specification as [A2A #2468](https://github.com/a2aproject/A2A/pull/2468) proposes it, and may change while that pull request is under review. The two live behaviors are used only by the live exchange tests.
 
-**The live exchange over JSON-RPC and REST.** A2A does not say yet how a server tells a later call of an exchange from a call that opens one, and the tests follow the ACTS specification here, which is tentative. What they expect of an agent:
+**The live exchange over JSON-RPC and REST.** The tests follow the open A2A pull request [#2592](https://github.com/a2aproject/A2A/pull/2592) here, which is tentative until it is merged. What they expect of an agent:
 
-- A `SendLiveMessage` call (`POST /message:live` over REST) whose message names no task, or a task with no live exchange open, opens an exchange. It is answered with an event stream that starts with the task and stays open until the task is finished.
-- A call whose message names a task that has a live exchange open is a later request of that exchange. It is answered with the task as it is, as one JSON document and not as a stream, and its effect is delivered on the open stream.
-- A call that opens with `subscribe` for a task that does not exist is refused with `TaskNotFoundError`, and every call is refused with `UnsupportedOperationError` when the card does not advertise `streaming`.
+- Every `SendLiveMessage` call (`POST /message:live` over REST) opens an exchange of its own. It is answered with an event stream that starts with the task and stays open until the task is finished.
+- Later input to the task is a `SendMessage` call (`POST /message:send` over REST) with `returnImmediately: true` whose message names the task. It is answered with the task as it is, as one JSON document and not as a stream, and its effect is delivered on the open stream.
+- A call that opens with `subscribe` for a task that does not exist is refused with `TaskNotFoundError`, and every `SendLiveMessage` call is refused with `UnsupportedOperationError` when the card does not advertise `streaming`.
 
 The tests of rejected requests (a late `subscribe`, a message for another task, a request of an unknown kind, a declined message, an update to an artifact the agent keeps) run over gRPC only, where a rejection is a `StreamError` on the stream and the stream stays open. One of them, `STREAM-LIVE-019`, checks that a rejection leaves the generation where it was. It can see that only if every accepted client message is also delivered on the exchange as a `message_update`, so that each change to the task is one event; it is a `should` test for that reason.
 

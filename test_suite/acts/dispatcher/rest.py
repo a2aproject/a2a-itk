@@ -93,10 +93,11 @@ class RestDispatcher(HttpDispatcher):
     async def _live_uplink(
         self, request: Mapping[str, Any], headers: Mapping[str, str] | None
     ) -> WireResponse:
+        params = self._uplink_send_message_params(request)
         binding = binding_for_operation(
-            Operation.SEND_LIVE_MESSAGE, declared_version(self._headers(headers))
+            Operation.SEND_MESSAGE, declared_version(self._headers(headers))
         )
-        path, body = self._split_params(binding, Operation.SEND_LIVE_MESSAGE, request)
+        path, body = self._split_params(binding, Operation.SEND_MESSAGE, params)
         response, parsed, text = await self._one_document(
             binding.rest_method.value, path, payload=body, headers=headers
         )

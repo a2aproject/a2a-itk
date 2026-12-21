@@ -547,24 +547,31 @@ class _MustNotBeRead(httpx.AsyncByteStream):
 
 
 class TestLiveExchange:
-    """`SendLiveMessage` over JSON-RPC: one call opens the exchange and is
-    answered with the event stream that stays open, and every later request
-    is a call of its own, answered with the task."""
+    """`SendLiveMessage` over JSON-RPC (A2A §5.9, §9.4.9): one call opens
+    the exchange and is answered with the event stream that stays open, and
+    every later request is sent via `SendMessage` with
+    `configuration.returnImmediately: true`, answered with a
+    `SendMessageResponse`."""
 
-    OPENING = {'sendMessage': {'message': {'messageId': 'm1', 'role': 'ROLE_USER'}}}
-    LATER = {'sendMessage': {'message': {'messageId': 'm2', 'taskId': 'T1'}}}
+    OPENING = stream_request(
+        'send_message', {'message': {'messageId': 'm1', 'role': 'ROLE_USER'}}
+    )
+    LATER = stream_request(
+        'send_message', {'message': {'messageId': 'm2', 'taskId': 'T1'}}
+    )
     TASK = {'id': 'T1', 'status': {'state': 'TASK_STATE_WORKING'}}
+    SEND_RESPONSE = {'task': TASK}
 
     @staticmethod
     def serving(later: Callable[[httpx.Request], httpx.Response]):
-        """An agent that opens an exchange for a message without a task, and
-        hands a message that names one to ``later``."""
+        """An agent that opens a downlink on `SendLiveMessage` and hands
+        `SendMessage` calls to ``later``."""
         seen: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            params = json.loads(request.content)['params']
-            if 'taskId' in params.get('sendMessage', {}).get('message', {}):
+            envelope = json.loads(request.content)
+            if envelope['method'] == 'SendMessage':
                 return later(request)
             body = sse(
                 result({'task': {'id': 'T1'}}),
@@ -578,7 +585,9 @@ class TestLiveExchange:
         return handler
 
     def acknowledging(self):
-        return self.serving(lambda request: httpx.Response(200, json=result(self.TASK)))
+        return self.serving(
+            lambda request: httpx.Response(200, json=result(self.SEND_RESPONSE))
+        )
 
     def test_nothing_is_sent_until_the_downlink_is_read(self):
         handler = self.acknowledging()
@@ -606,7 +615,24 @@ class TestLiveExchange:
             {'task': {'id': 'T1'}}, {'statusUpdate': {'taskId': 'T1'}},
         ]
 
-    def test_a_later_request_is_a_call_of_its_own_answered_with_the_task(self):
+    def test_a_subscribe_opening_call_accepts_an_event_stream(self):
+        handler = self.acknowledging()
+        opening = stream_request('subscribe', {'id': 'T1'})
+
+        async def run():
+            exchange = make(handler).live(opening, {'A2A-Version': '1.1'})
+            return [event async for event in exchange.events()]
+
+        events = asyncio.run(run())
+        (request,) = handler.seen
+        envelope = json.loads(request.content)
+        assert envelope['method'] == 'SendLiveMessage'
+        assert envelope['params'] == {'subscribe': {'id': 'T1'}}
+        assert [event.data for event in events] == [
+            {'task': {'id': 'T1'}}, {'statusUpdate': {'taskId': 'T1'}},
+        ]
+
+    def test_a_later_request_is_sent_as_non_blocking_send_message(self):
         handler = self.acknowledging()
 
         async def run():
@@ -618,21 +644,56 @@ class TestLiveExchange:
 
         answer = asyncio.run(run())
         (request,) = handler.seen
+        assert request.method == 'POST'
+        assert request.url.path == '/'
         assert request.headers['authorization'] == 'Bearer t'
-        envelope = json.loads(request.content)
-        # The same operation as the call that opens an exchange, sent the
-        # same way. Only what the agent answers tells the two apart.
-        assert envelope['method'] == 'SendLiveMessage'
-        assert envelope['params'] == self.LATER
         assert request.headers['a2a-version'] == '1.1'
-        assert request.headers['accept'].startswith('text/event-stream')
+        assert 'text/event-stream' not in request.headers.get('accept', '')
+        envelope = json.loads(request.content)
+        assert envelope['method'] == 'SendMessage'
+        assert envelope['params'] == {
+            'message': {'messageId': 'm2', 'taskId': 'T1'},
+            'configuration': {'returnImmediately': True},
+        }
+        assert 'configuration' not in self.LATER['request']
         assert answer.status == 200
         assert answer.error is None
-        assert answer.payload == self.TASK
+        assert answer.payload == self.SEND_RESPONSE
+
+    def test_a_later_request_preserves_existing_configuration_and_sets_return_immediately(self):
+        handler = self.acknowledging()
+        later = stream_request(
+            'send_message',
+            {
+                'message': {'messageId': 'm2', 'taskId': 'T1'},
+                'configuration': {'historyLength': 5},
+            },
+        )
+
+        async def run():
+            return await make(handler).live(self.OPENING).send(later)
+
+        answer = asyncio.run(run())
+        assert answer.error is None
+        params = json.loads(handler.seen[0].content)['params']
+        assert params['configuration'] == {'historyLength': 5, 'returnImmediately': True}
+        assert later['request']['configuration'] == {'historyLength': 5}
+
+    def test_a_non_send_message_uplink_is_rejected_before_dispatch(self):
+        handler = self.acknowledging()
+
+        async def run():
+            return await make(handler).live(self.OPENING).send(
+                stream_request('subscribe', {'id': 'T1'})
+            )
+
+        with pytest.raises(DispatchError, match='HTTP live uplink requires'):
+            asyncio.run(run())
+        assert handler.seen == []
 
     def test_a_later_request_answered_with_an_event_stream_is_refused_unread(self):
-        """An agent that took the call for one that opens a second exchange.
-        Its stream would stay open, so it must not be read to find out."""
+        """An agent that answered a later `SendMessage` call with an event
+        stream. Its stream would stay open, so it must not be read to find out."""
         body = _MustNotBeRead()
         handler = self.serving(
             lambda request: httpx.Response(
@@ -648,9 +709,15 @@ class TestLiveExchange:
             asyncio.run(run())
         assert body.closed
 
-    def test_a_later_request_answered_with_an_error_is_returned_with_it(self):
+    @pytest.mark.parametrize(('code', 'message', 'expected_type'), [
+        (-32001, 'no such task', ErrorType.TASK_NOT_FOUND),
+        (-32603, 'not accepting input', ErrorType.INTERNAL),
+    ])
+    def test_a_later_request_answered_with_an_error_is_returned_with_it(
+        self, code, message, expected_type
+    ):
         handler = self.serving(
-            lambda request: httpx.Response(200, json=error(-32001, 'no such task'))
+            lambda request: httpx.Response(200, json=error(code, message))
         )
 
         async def run():
@@ -658,8 +725,9 @@ class TestLiveExchange:
 
         answer = asyncio.run(run())
         assert answer.payload is None
-        assert answer.error.error_type is ErrorType.TASK_NOT_FOUND
-        assert answer.error.message == 'no such task'
+        assert answer.error.error_type is expected_type
+        assert answer.error.jsonrpc_code == code
+        assert answer.error.message == message
 
     def test_a_later_request_that_cannot_be_delivered_raises(self):
         def unreachable(request):

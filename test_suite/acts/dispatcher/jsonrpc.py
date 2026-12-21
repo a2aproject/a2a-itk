@@ -106,10 +106,11 @@ class JsonRpcDispatcher(HttpDispatcher):
     async def _live_uplink(
         self, request: Mapping[str, Any], headers: Mapping[str, str] | None
     ) -> WireResponse:
+        params = self._uplink_send_message_params(request)
         response, parsed, text = await self._one_document(
             'POST',
             self.rpc_path,
-            payload=self._envelope(Operation.SEND_LIVE_MESSAGE, request),
+            payload=self._envelope(Operation.SEND_MESSAGE, params),
             headers=headers,
         )
         return WireResponse(

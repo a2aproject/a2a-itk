@@ -4464,6 +4464,24 @@ class TestLiveSteps:
         assert self.play(sut, self.step(request)).result is Outcome.PASS
         assert sut.sent[0][1][LIVE_SEND]['message']['taskId'] == 'T7'
 
+    @pytest.mark.parametrize('binding', [TransportBinding.JSONRPC, TransportBinding.REST])
+    def test_an_artifact_only_uplink_naming_a_task_is_allowed_over_http(self, binding):
+        """A2A §5.9: a `SendMessageRequest` with only `artifactUpdates` names
+        its task through the updates and may be sent over HTTP."""
+        sut = LiveSut(
+            [self.TASK],
+            lambda said: [self.DONE, CLOSE] if said == 'done' else [],
+            binding=binding,
+        )
+        artifact_only = {'send_message': {
+            'artifactUpdates': [{
+                'taskId': '{{exchange.taskId}}',
+                'artifact': {'artifactId': 'a1', 'parts': [{'text': 'draft'}]},
+            }],
+        }}
+        result = self.play(sut, self.step(artifact_only, self.say('done')))
+        assert result.result is Outcome.PASS, result.failure
+
     def test_over_grpc_any_kind_of_request_may_follow(self):
         rejection = {'error': {'code': 'FAILED_PRECONDITION'}}
         sut = LiveSut(

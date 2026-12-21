@@ -29,6 +29,7 @@ from test_suite.acts.dispatcher.base import (
     WireError,
     WireResponse,
 )
+from test_suite.acts.dispatcher.params import LIVE_REQUEST_MEMBERS
 from test_suite.acts.schema import Operation, RawBlock
 from test_suite.acts.wire_map import (
     ERROR_INFO_TYPE,
@@ -417,10 +418,29 @@ class HttpDispatcher(Dispatcher):
     ) -> LiveExchange:
         return _HttpLiveExchange(self, request, headers)
 
+    @staticmethod
+    def _uplink_send_message_params(request: Mapping[str, Any]) -> dict[str, Any]:
+        """Turn a ``StreamRequest`` JSON mapping into a ``SendMessageRequest``
+        with ``configuration.returnImmediately`` set to ``true`` (A2A §5.9).
+        """
+        member = LIVE_REQUEST_MEMBERS['send_message']
+        inner = request.get(member)
+        if not isinstance(inner, Mapping):
+            raise DispatchError(
+                f'HTTP live uplink requires a `{member}` payload; got {sorted(request)}'
+            )
+        params = dict(inner)
+        if 'tenant' in request and 'tenant' not in params:
+            params['tenant'] = request['tenant']
+        config = dict(params.get('configuration') or {})
+        config['returnImmediately'] = True
+        params['configuration'] = config
+        return params
+
     async def _live_uplink(
         self, request: Mapping[str, Any], headers: Mapping[str, str] | None
     ) -> WireResponse:
-        """Send one later request of a live exchange, as a call of its own.
+        """Send one later request of a live exchange via ``SendMessage``.
 
         Implemented by each subclass with :meth:`_one_document`.
         """
@@ -436,16 +456,14 @@ class HttpDispatcher(Dispatcher):
     ) -> tuple[httpx.Response, Any, str]:
         """Make a call that has to be answered with one document.
 
-        Returns the response, its parsed body and the body as text. A later
-        request of a live exchange is the same operation as the one that
-        opened it, so it is sent with the same headers, and only what the SUT
-        answers tells the two apart. An answer that is an event stream is
-        refused here without being read: the stream would stay open for as
-        long as the SUT keeps the exchange it has started.
+        Returns the response, its parsed body and the body as text. On the
+        HTTP bindings a later request of a live exchange is sent as a
+        non-blocking ``SendMessage`` call (A2A §5.9) and answered with a
+        single ``SendMessageResponse`` (or error), never an event stream. An
+        answer that is an event stream is refused here without being read: the
+        stream would stay open for as long as the SUT keeps it.
         """
-        merged = self._headers(
-            headers, content_type=self.content_type, accept=STREAM_ACCEPT
-        )
+        merged = self._headers(headers, content_type=self.content_type)
         try:
             async with self._client.stream(
                 method, self._url(path), headers=merged, content=json.dumps(payload)
@@ -453,8 +471,8 @@ class HttpDispatcher(Dispatcher):
                 if self._is_sse(response):
                     raise MalformedResponse(
                         'the SUT answered a later request of a live exchange '
-                        'with an event stream; it is answered with the current '
-                        'task and no events'
+                        'with an event stream; it is answered with a '
+                        'SendMessageResponse and no events'
                     )
                 await response.aread()
                 parsed, text = parse_json_body(response)
@@ -526,10 +544,11 @@ class HttpDispatcher(Dispatcher):
 
 
 class _HttpLiveExchange(LiveExchange):
-    """A live exchange over an HTTP binding.
+    """A live exchange over an HTTP binding (A2A §5.9).
 
-    The response to the opening call is the downlink and stays open. Each
-    later request is a short call of its own to the same operation.
+    The response to the opening ``SendLiveMessage`` call is the downlink and
+    stays open. Each later request is sent as a non-blocking ``SendMessage``
+    call with ``configuration.returnImmediately: true``.
     """
 
     def __init__(

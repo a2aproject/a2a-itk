@@ -148,15 +148,15 @@ suites:
                   state: TASK_STATE_COMPLETED
 
       - id: STREAM-LIVE-003
-        name: "On an HTTP binding an uplink call is answered with the current Task only"
+        name: "On an HTTP binding input to a live exchange is answered with the current Task only"
         description: >
-          On JSON-RPC and REST each later request of a live exchange is a separate call. That
-          call returns only an acknowledgment, the current Task, and does not repeat task
-          events, while the effect of the request arrives on the downlink. The runner fails an
-          uplink call answered with an event stream. The A2A text states the acknowledgment
-          without a requirement keyword, so the level is should. Tentative: the A2A binding
-          sections do not yet list SendLiveMessage, and the text does not say how a server
-          matches an HTTP uplink call to its downlink.
+          On JSON-RPC and REST the call that opens a live exchange cannot carry later input, so each
+          later message is sent with SendMessage and returnImmediately. That call returns the Task
+          as it stands after the message was applied and never carries task events, while the effect
+          of the message arrives on the downlink. The runner fails such a call answered with an
+          event stream. The A2A text states the acknowledgment without a requirement keyword, so the
+          level is should. Tentative: this follows https://github.com/a2aproject/A2A/pull/2592,
+          which is not merged yet.
         spec_ref: "docs/specification.md#3112-send-live-message"
         level: should
         min_spec_version: "1.1"
@@ -187,9 +187,10 @@ suites:
                       parts:
                         - text: "acknowledge me"
                   expect_ack:
-                    id: "{{exchange.taskId}}"
-                    status:
-                      state: {type: string}
+                    task:
+                      id: "{{exchange.taskId}}"
+                      status:
+                        state: {type: string}
                 - id: finish
                   after_event:
                     status_update:
