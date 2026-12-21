@@ -17,6 +17,7 @@ import pytest
 
 from test_suite.acts.dispatcher import DispatchError, RestDispatcher
 from test_suite.acts.dispatcher.base import MalformedResponse, StreamNotOpened
+from test_suite.acts.dispatcher.params import stream_request
 from test_suite.acts.schema import (
     ErrorType,
     HttpMethod,
@@ -607,13 +608,20 @@ class _MustNotBeRead(httpx.AsyncByteStream):
 
 
 class TestLiveExchange:
-    """`SendLiveMessage` over REST: `POST /message:live` opens the exchange
-    and is answered with the event stream that stays open, and every later
-    request is one more `POST /message:live`, answered with the task."""
+    """`SendLiveMessage` over REST (A2A §5.9, §11.7): `POST /message:live`
+    opens the exchange and is answered with the event stream that stays open,
+    and every later request is `POST /message:send` with
+    `configuration.returnImmediately: true`, answered with a
+    `SendMessageResponse`."""
 
-    OPENING = {'sendMessage': {'message': {'messageId': 'm1', 'role': 'ROLE_USER'}}}
-    LATER = {'sendMessage': {'message': {'messageId': 'm2', 'taskId': 'T1'}}}
+    OPENING = stream_request(
+        'send_message', {'message': {'messageId': 'm1', 'role': 'ROLE_USER'}}
+    )
+    LATER = stream_request(
+        'send_message', {'message': {'messageId': 'm2', 'taskId': 'T1'}}
+    )
     TASK = {'id': 'T1', 'status': {'state': 'TASK_STATE_WORKING'}}
+    SEND_RESPONSE = {'task': TASK}
 
     @staticmethod
     def serving(later: Callable[[httpx.Request], httpx.Response]):
@@ -621,8 +629,7 @@ class TestLiveExchange:
 
         def handler(request: httpx.Request) -> httpx.Response:
             seen.append(request)
-            body = json.loads(request.content)
-            if 'taskId' in body.get('sendMessage', {}).get('message', {}):
+            if request.url.path == '/message:send':
                 return later(request)
             return httpx.Response(
                 200,
@@ -634,7 +641,9 @@ class TestLiveExchange:
         return handler
 
     def acknowledging(self):
-        return self.serving(lambda request: httpx.Response(200, json=self.TASK))
+        return self.serving(
+            lambda request: httpx.Response(200, json=self.SEND_RESPONSE)
+        )
 
     def test_nothing_is_sent_until_the_downlink_is_read(self):
         handler = self.acknowledging()
@@ -660,7 +669,24 @@ class TestLiveExchange:
             {'task': {'id': 'T1'}}, {'statusUpdate': {'taskId': 'T1'}},
         ]
 
-    def test_a_later_request_is_a_post_of_its_own_answered_with_the_task(self):
+    def test_a_subscribe_opening_call_accepts_an_event_stream(self):
+        handler = self.acknowledging()
+        opening = stream_request('subscribe', {'id': 'T1'})
+
+        async def run():
+            exchange = make(handler).live(opening, {'A2A-Version': '1.1'})
+            return [event async for event in exchange.events()]
+
+        events = asyncio.run(run())
+        (request,) = handler.seen
+        assert request.method == 'POST'
+        assert request.url.path == '/message:live'
+        assert json.loads(request.content) == {'subscribe': {'id': 'T1'}}
+        assert [event.data for event in events] == [
+            {'task': {'id': 'T1'}}, {'statusUpdate': {'taskId': 'T1'}},
+        ]
+
+    def test_a_later_request_is_sent_as_non_blocking_send_message(self):
         handler = self.acknowledging()
 
         async def run():
@@ -672,13 +698,48 @@ class TestLiveExchange:
         (request,) = handler.seen
         assert request.headers['authorization'] == 'Bearer t'
         assert request.method == 'POST'
-        assert request.url.path == '/message:live'
-        assert json.loads(request.content) == self.LATER
+        assert request.url.path == '/message:send'
+        assert json.loads(request.content) == {
+            'message': {'messageId': 'm2', 'taskId': 'T1'},
+            'configuration': {'returnImmediately': True},
+        }
+        assert 'configuration' not in self.LATER['request']
         assert request.headers['a2a-version'] == '1.1'
-        assert request.headers['accept'].startswith('text/event-stream')
+        assert 'text/event-stream' not in request.headers.get('accept', '')
         assert answer.status == 200
         assert answer.error is None
-        assert answer.payload == self.TASK
+        assert answer.payload == self.SEND_RESPONSE
+
+    def test_a_later_request_preserves_existing_configuration_and_sets_return_immediately(self):
+        handler = self.acknowledging()
+        later = stream_request(
+            'send_message',
+            {
+                'message': {'messageId': 'm2', 'taskId': 'T1'},
+                'configuration': {'historyLength': 5},
+            },
+        )
+
+        async def run():
+            return await make(handler).live(self.OPENING).send(later)
+
+        answer = asyncio.run(run())
+        assert answer.error is None
+        body = json.loads(handler.seen[0].content)
+        assert body['configuration'] == {'historyLength': 5, 'returnImmediately': True}
+        assert later['request']['configuration'] == {'historyLength': 5}
+
+    def test_a_non_send_message_uplink_is_rejected_before_dispatch(self):
+        handler = self.acknowledging()
+
+        async def run():
+            return await make(handler).live(self.OPENING).send(
+                stream_request('subscribe', {'id': 'T1'})
+            )
+
+        with pytest.raises(DispatchError, match='HTTP live uplink requires'):
+            asyncio.run(run())
+        assert handler.seen == []
 
     def test_a_later_request_answered_with_an_event_stream_is_refused_unread(self):
         body = _MustNotBeRead()
@@ -709,6 +770,23 @@ class TestLiveExchange:
         answer = asyncio.run(run())
         assert answer.status == 404
         assert answer.error.error_type is ErrorType.TASK_NOT_FOUND
+
+    def test_a_later_request_declined_with_503_is_returned_as_error(self):
+        handler = self.serving(
+            lambda request: httpx.Response(
+                503,
+                json=status_error(503, 'UNAVAILABLE', 'not accepting input'),
+            )
+        )
+
+        async def run():
+            return await make(handler).live(self.OPENING).send(self.LATER)
+
+        answer = asyncio.run(run())
+        assert answer.status == 503
+        assert answer.error is not None
+        assert answer.error.status == 'UNAVAILABLE'
+        assert answer.error.message == 'not accepting input'
 
     def test_an_agent_that_refuses_to_open_the_exchange(self):
         handler = replying(

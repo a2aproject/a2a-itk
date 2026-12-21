@@ -1751,76 +1751,12 @@ class TestDeliveriesAndClientStreamsEndToEnd:
 # Live exchanges, end to end
 # ---------------------------------------------------------------------------
 #
-# Over JSON-RPC a live exchange is several calls: one that opens it and is
-# answered with the event stream, and one for each later request, answered
-# with the task. The corpus tests of it run above with the rest of the corpus.
-# Here they run against agents that get the exchange wrong.
-
-LIVE_REJECTION_PROBE = '''\
-acts_version: "1.0"
-spec_version: "1.1"
-suites:
-  - id: live-rejection-probe
-    name: Live rejection probe
-    tests:
-      - id: PROBE-LIVE-DECLINED
-        name: A declined message is reported on the downlink and changes nothing
-        level: should
-        min_spec_version: "1.1"
-        requires_behaviors: [tck-live-reject]
-        runner_requirements: [live_stream]
-        preconditions:
-          capabilities: {streaming: true}
-        steps:
-          - id: exchange
-            live:
-              open:
-                send_message:
-                  message:
-                    role: ROLE_USER
-                    parts: [{text: "tck-live-reject probe"}]
-              uplink:
-                - id: declined
-                  send_message:
-                    message:
-                      role: ROLE_USER
-                      messageId: probe-declined
-                      taskId: "{{exchange.taskId}}"
-                      parts: [{text: "reject this one"}]
-                  expect_ack:
-                    id: "{{exchange.taskId}}"
-                - id: accepted
-                  after_event:
-                    error: {referenceId: probe-declined}
-                  send_message:
-                    message:
-                      role: ROLE_USER
-                      taskId: "{{exchange.taskId}}"
-                      parts: [{text: "accepted after the rejection"}]
-                - id: finish
-                  after_event:
-                    status_update:
-                      status:
-                        message:
-                          parts: [{text: "live-echo:1"}]
-                  send_message:
-                    message:
-                      role: ROLE_USER
-                      taskId: "{{exchange.taskId}}"
-                      parts: [{text: done}]
-            capture: {taskId: task.id}
-            expect_stream:
-              timeout_ms: 30000
-              ordering: [monotonic_state, contiguous_generation]
-              events:
-                - description: The rejection names the message it refers to
-                  match: any_position
-                  error:
-                    referenceId: probe-declined
-                    code: {type: string}
-              final_event:
-                status: {state: TASK_STATE_COMPLETED}
-'''
+# Over JSON-RPC a live exchange splits across two calls (A2A §5.9):
+# `SendLiveMessage` opens the downlink event stream, and each later request is
+# sent via `SendMessage` with `configuration.returnImmediately: true`,
+# answered with a `SendMessageResponse` holding the `Task` under `task`. The
+# corpus tests of it run above with the rest of the corpus. Here they run
+# against agents that get the exchange wrong.
 
 
 class TestLiveExchangesEndToEnd:
@@ -1840,20 +1776,47 @@ class TestLiveExchangesEndToEnd:
         (exchange,) = result.steps
         assert exchange.checks >= 5
 
+    def test_later_requests_are_sent_as_non_blocking_send_message(self, behaviors_path):
+        """On JSON-RPC each later request goes through `SendMessage` with
+        `configuration.returnImmediately: true`."""
+        seen: list[pb.SendMessageRequest] = []
+
+        def record_sends(agent: MockAgent) -> None:
+            send_message = agent.send_message
+
+            async def recorded(request, version):
+                seen.append(request)
+                return await send_message(request, version)
+
+            agent.send_message = recorded
+
+        result = self.run_one(behaviors_path, 'STREAM-LIVE-003', record_sends)
+        assert result.result is Outcome.PASS, result.failure
+        assert len(seen) == 2
+        assert all(req.configuration.return_immediately for req in seen)
+
     def test_an_agent_that_answers_a_later_request_with_events_is_caught(
         self, behaviors_path
     ):
-        """It takes every call for one that opens an exchange. The message
-        still reaches the task, so the downlink looks right; what is wrong
-        is the answer to the call."""
-        def always_open(agent: MockAgent) -> None:
-            def as_a_new_exchange(record, send, version):
-                agent._hand_over(agent._accept(send, version), send)
-                return agent._follow(record, version, [agent._snapshot(record)], live=True)
+        """It answers a later `SendMessage` call with an event stream. The
+        message still reaches the task, so the downlink looks right; what is
+        wrong is the answer to the call."""
+        def stream_on_uplink(agent: MockAgent) -> None:
+            rpc_send = agent._rpc_send_message
 
-            agent._live_uplink = as_a_new_exchange
+            async def as_a_stream(params, version):
+                if params.get('message', {}).get('taskId'):
+                    req = pb.SendMessageRequest()
+                    from google.protobuf.json_format import ParseDict
+                    ParseDict(params, req)
+                    record = agent._accept(req, version)
+                    agent._hand_over(record, req)
+                    return agent._follow(record, version, [agent._snapshot(record)], live=True)
+                return await rpc_send(params, version)
 
-        result = self.run_one(behaviors_path, 'STREAM-LIVE-003', always_open)
+            agent._rpc_send_message = as_a_stream
+
+        result = self.run_one(behaviors_path, 'STREAM-LIVE-003', stream_on_uplink)
         assert result.result is Outcome.FAIL
         assert result.failure.step_id == 'exchange'
         assert result.failure.assertion_path == "uplink['acknowledged']"
@@ -1861,18 +1824,95 @@ class TestLiveExchangesEndToEnd:
 
     def test_an_agent_that_acknowledges_with_another_task_is_caught(self, behaviors_path):
         def another_task(agent: MockAgent) -> None:
-            uplink = agent._live_uplink
+            send_message = agent.send_message
 
-            def renamed(record, send, version):
-                task = uplink(record, send, version)
-                task.id = 'some-other-task'
-                return task
+            async def renamed(request, version):
+                response = await send_message(request, version)
+                if request.message.task_id and response.HasField('task'):
+                    response.task.id = 'some-other-task'
+                return response
 
-            agent._live_uplink = renamed
+            agent.send_message = renamed
 
         result = self.run_one(behaviors_path, 'STREAM-LIVE-003', another_task)
         assert result.result is Outcome.FAIL
-        assert result.failure.assertion_path == "uplink['acknowledged'].ack.id"
+        assert result.failure.assertion_path == "uplink['acknowledged'].ack.task.id"
+
+    def test_an_agent_that_declines_an_uplink_with_temporary_unavailability_is_caught(
+        self, behaviors_path, tmp_path
+    ):
+        """On JSON-RPC an agent that declines input returns `-32603` on the
+        `SendMessage` call instead of emitting a `StreamError` (A2A §5.9)."""
+        from tests.mock_agent import AgentError, ErrorKind
+
+        probe = tmp_path / 'live-decline.acts.yaml'
+        probe.write_text(
+            '''\
+acts_version: "1.0"
+spec_version: "1.1"
+suites:
+  - id: live-decline-probe
+    name: Live decline probe
+    tests:
+      - id: PROBE-LIVE-503
+        name: An uplink rejected with -32603 fails that uplink
+        level: should
+        min_spec_version: "1.1"
+        requires_behaviors: [tck-live-echo]
+        runner_requirements: [live_stream]
+        preconditions:
+          capabilities: {streaming: true}
+        steps:
+          - id: exchange
+            live:
+              open:
+                send_message:
+                  message:
+                    role: ROLE_USER
+                    parts: [{text: "tck-live-echo decline probe"}]
+              uplink:
+                - id: declined
+                  send_message:
+                    message:
+                      role: ROLE_USER
+                      taskId: "{{exchange.taskId}}"
+                      parts: [{text: "decline me"}]
+                - id: finish
+                  send_message:
+                    message:
+                      role: ROLE_USER
+                      taskId: "{{exchange.taskId}}"
+                      parts: [{text: "done"}]
+            capture: {taskId: task.id}
+            expect_stream:
+              timeout_ms: 5000
+              final_event:
+                status: {state: TASK_STATE_COMPLETED}
+''',
+            encoding='utf-8',
+        )
+
+        def decline_first(agent: MockAgent) -> None:
+            send_message = agent.send_message
+
+            async def declining(request, version):
+                if (
+                    request.message.task_id
+                    and request.message.parts
+                    and request.message.parts[0].text == 'decline me'
+                ):
+                    raise AgentError(ErrorKind(-32603), 'not accepting input right now')
+                return await send_message(request, version)
+
+            agent.send_message = declining
+
+        result = self.run_one(
+            behaviors_path, 'PROBE-LIVE-503', decline_first, suite_path=probe
+        )
+        assert result.result is Outcome.FAIL
+        assert result.failure.assertion_path == "uplink['declined']"
+        assert 'InternalError' in result.failure.message
+        assert 'not accepting input right now' in result.failure.message
 
     def test_an_agent_that_does_not_answer_on_the_downlink_is_caught(self, behaviors_path):
         """It takes the messages and echoes none. The request held for the
@@ -1927,55 +1967,6 @@ class TestLiveExchangesEndToEnd:
         result = self.run_one(behaviors_path, 'STREAM-LIVE-010', any_task)
         assert result.result is Outcome.FAIL
         assert 'expected an error, but the stream opened' in result.failure.message
-
-    # -- a request the agent declines ------------------------------------------------
-
-    @pytest.fixture
-    def probe(self, tmp_path) -> Path:
-        path = tmp_path / 'live-rejection.acts.yaml'
-        path.write_text(LIVE_REJECTION_PROBE, encoding='utf-8')
-        return path
-
-    def test_a_declined_message_is_reported_and_the_exchange_goes_on(
-        self, behaviors_path, probe
-    ):
-        """Over JSON-RPC, where this agent reports the rejection on the
-        downlink and still answers the call with the task. The corpus tests
-        of rejections are for gRPC only, because A2A leaves it to each
-        binding how a rejection reaches the caller."""
-        result = self.run_one(behaviors_path, 'PROBE-LIVE-DECLINED', suite_path=probe)
-        assert result.result is Outcome.PASS, result.failure
-
-    def test_an_agent_that_never_reports_the_rejection_is_caught(
-        self, behaviors_path, probe
-    ):
-        def swallow(agent: MockAgent) -> None:
-            agent._live_uplink = lambda record, send, version: agent._view(record)
-
-        result = self.run_one(
-            behaviors_path, 'PROBE-LIVE-DECLINED', swallow, suite_path=probe
-        )
-        assert result.result is Outcome.FAIL
-        assert result.failure.assertion_path == "uplink['accepted']"
-
-    def test_a_rejection_that_moves_the_task_on_is_caught(self, behaviors_path, probe):
-        """A rejected request does not change the task, so the generation
-        must not move: the events after it would otherwise skip a value."""
-        def counts_it(agent: MockAgent) -> None:
-            uplink = agent._live_uplink
-
-            def advancing(record, send, version):
-                if send.message.message_id == 'probe-declined':
-                    agent._advance(record)
-                return uplink(record, send, version)
-
-            agent._live_uplink = advancing
-
-        result = self.run_one(
-            behaviors_path, 'PROBE-LIVE-DECLINED', counts_it, suite_path=probe
-        )
-        assert result.result is Outcome.FAIL
-        assert 'generation' in result.failure.message
 
 
 # ---------------------------------------------------------------------------
