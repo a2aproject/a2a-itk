@@ -16,18 +16,19 @@ A snapshot of what the interoperability suite covers, what it deliberately leave
 All six repositories use the shared driver (`scripts/run_itk_shared.sh`) and the shared scenario sets (`ITK_SCENARIO_SET=shared`). None carries a `scenarios.json` of its own any more, though the legacy format is still accepted.
 
 Java, Rust and .NET have no `v03` line.
+Rust also has a `v11` peer pinned to a development commit that serves A2A 1.1 and 1.0 on all three transports.
 
 ## What a run covers
 
-Per SDK, per night, the nightly set walks the SUT against each of the nine peer lines in the matrix (`peers: all` includes the SUT's own SDK at `main`, so every SDK is also tested against its own released head) over every transport the pair can speak, with:
+Per SDK, per night, the nightly set walks the SUT against each peer line in the matrix (`peers: all` includes the SUT's own SDK at `main`, so every SDK is also tested against its own released head) over every transport the pair can speak, with:
 
 - `send_message`, non-streaming and streaming
 - `push_notification`
 - `resubscribe` (streaming)
 
-That is up to 9 peers x 3 transports x 4 variants = 108 scenarios before exclusions, each a pass/fail of its own. The PR set is a four-peer star with the same variants, plus the SUT's own lines.
+That is up to 10 peers x 3 transports x 4 variants = 120 scenarios before transport limits and exclusions, each a pass/fail of its own. The PR set is a four-peer star with the same variants, plus the SUT's own lines.
 
-A SUT that declares A2A 1.1 in `sut_protocol_versions` (in CI, `ITK_SUT_PROTOCOL_VERSIONS=1.1,1.0,0.3` in the SDK's `run_itk.sh` or workflow, once its agent card lists 1.1) also runs, against every peer line that speaks 1.1, `resubscribe_from_generation`, `live_message`, `user_artifacts`, `multi_turn` and `long_poll`: in the PR set as one star each, and in the nightly set one peer at a time, with `send_message` forced to 1.0 and two relay chains as well. Which lines speak 1.1 is in `matrix.yaml`; while none does, only the relay chains run.
+A SUT that declares A2A 1.1 in `sut_protocol_versions` (in CI, `ITK_SUT_PROTOCOL_VERSIONS=1.1,1.0,0.3` in the SDK's `run_itk.sh` or workflow, once its agent card lists 1.1) also runs, against every peer line that speaks 1.1, `resubscribe_from_generation`, `live_message`, `user_artifacts`, `multi_turn` and `long_poll`: in the PR set as one star each, and in the nightly set one peer at a time, with `send_message` forced to 1.0 and two relay chains as well. [`matrix.yaml`](../../matrix.yaml) records the versions each peer serves.
 
 ## Known failures
 
@@ -58,6 +59,6 @@ Carried over from the project backlog. None is in progress unless noted.
 
 **More operations.** `get_task`, `list_tasks`, the push-notification config CRUD operations and `get_extended_agent_card` are not exercised by any traversal.
 
-**PR set over the full matrix.** The PR set names four peers explicitly. A `peers: all` PR set would catch more but costs nine agent builds per run; the cost has not been measured.
+**PR set over the full matrix.** The PR set names four peers explicitly. A `peers: all` PR set would build every peer in the matrix; the cost has not been measured.
 
 **Entry request URL.** `testlib.py` posts the initial request to `/jsonrpc/` or `/jsonrpc` depending on the first agent's language. The agents should agree on one, or ITK should read the URL from the card as the ACTS runner already does.
