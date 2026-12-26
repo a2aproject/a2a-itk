@@ -190,19 +190,36 @@ class TestSharedSetIsValid:
         """From three declarations.
 
         Transports split, and each peer only gets the ones it speaks:
-        7 unrestricted lines x 3 transports, plus go_v03 x 2 and ts_v03 x 1
-        = 24
+        8 unrestricted lines x 3 transports, plus go_v03 x 2 and ts_v03 x 1
+        = 27
         (peer, transport) pairs. Times four behaviour/streaming combinations —
         send_message non-streaming and streaming, push notification,
-        resubscribe — gives 96.
+        resubscribe — gives 108.
         """
         out = resolve(load_file(SHARED_NIGHTLY), Matrix.from_default())
-        assert len(out) == 24 * 4
+        assert len(out) == 27 * 4
 
     def test_every_nightly_scenario_is_single_transport(self):
         """One transport per scenario is what makes a failure name itself."""
         for s in resolve(load_file(SHARED_NIGHTLY), Matrix.from_default()):
             assert len(s.protocols) == 1, s.name
+
+    def test_rust_v11_joins_the_pr_scenarios_on_all_transports(self):
+        scenarios = resolve(
+            load_file(SHARED_PR), Matrix.from_default(),
+            sut_sdk='go', sut_protocol_versions=('1.1', '1.0'),
+        )
+        rust_cases = {
+            (s.behavior, transport)
+            for s in scenarios
+            if 'rust_v11' in s.sdks and s.behavior in _V11_BEHAVIORS
+            for transport in s.protocols
+        }
+        assert rust_cases == {
+            (behavior, transport)
+            for behavior in _V11_BEHAVIORS
+            for transport in ('jsonrpc', 'grpc', 'http_json')
+        }
 
     def test_ts_v03_is_jsonrpc_only(self):
         """Regression: the first shared nightly failed on ts_v03 over grpc and
@@ -222,7 +239,7 @@ class TestSharedSetIsValid:
         (SHARED_PR, {'current', 'dotnet_v10', 'go_v10', 'python_v10'}),
         (SHARED_NIGHTLY, {
             'current', 'dotnet_v10', 'go_v10', 'java_v10',
-            'python_v10', 'rust_v10', 'ts_v10',
+            'python_v10', 'rust_v10', 'rust_v11', 'ts_v10',
         }),
     ])
     def test_dotnet_push_keeps_only_v1_peers(self, path, expected_peers):
@@ -280,8 +297,15 @@ class TestSharedSetsAt11:
     SPEAKS_1_1 = ('1.1', '1.0', '0.3')
 
     @staticmethod
-    def _with_python_v11():
+    def _matrix_without_v11_lines():
         data = yaml.safe_load((ROOT / 'matrix.yaml').read_text(encoding='utf-8'))
+        for lines in data['sdks'].values():
+            lines.pop('v11', None)
+        return data
+
+    @classmethod
+    def _with_python_v11(cls):
+        data = cls._matrix_without_v11_lines()
         data['sdks']['python']['v11'] = {
             'repo': 'a2aproject/a2a-python', 'ref': 'c' * 40,
             'protocol_versions': ['1.1', '1.0', '0.3'],
@@ -388,7 +412,7 @@ class TestSharedSetsAt11:
     def test_nightly_runs_every_behavior_of_the_pr_set_against_every_peer(self, sdk):
         """Nightly covers all of PR, one pair at a time: every behavior the PR
         set runs, nightly runs against each peer on its own."""
-        data = yaml.safe_load((ROOT / 'matrix.yaml').read_text(encoding='utf-8'))
+        data = self._matrix_without_v11_lines()
         for line_sdk in ('python', 'go'):
             data['sdks'][line_sdk]['v11'] = {
                 'repo': f'a2aproject/a2a-{line_sdk}', 'ref': 'c' * 40,
@@ -451,7 +475,7 @@ class TestSharedSetsAt11:
     def test_the_sdks_own_v11_line_joins_a_1_1_star_once(self):
         """The 1.1 stars take every line that speaks 1.1, the SUT's own SDK
         included, and each only once."""
-        data = yaml.safe_load((ROOT / 'matrix.yaml').read_text(encoding='utf-8'))
+        data = self._matrix_without_v11_lines()
         for sdk in ('python', 'go'):
             data['sdks'][sdk]['v11'] = {
                 'repo': f'a2aproject/a2a-{sdk}', 'ref': 'c' * 40,
@@ -472,9 +496,9 @@ class TestSharedSetsAt11:
 
     @pytest.mark.parametrize('path', [SHARED_PR, SHARED_NIGHTLY])
     def test_without_a_v11_line_the_new_behaviors_resolve_to_nothing(self, path):
-        """Even for a SUT that speaks 1.1: no peer speaks it with it yet."""
+        """A SUT that speaks 1.1 needs a peer that also speaks it."""
         scenarios = resolve(
-            load_file(path), Matrix.from_default(),
+            load_file(path), Matrix.from_dict(self._matrix_without_v11_lines()),
             sut_sdk='go', sut_protocol_versions=self.SPEAKS_1_1,
         )
         assert scenarios

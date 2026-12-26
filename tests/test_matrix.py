@@ -236,9 +236,8 @@ class TestFromDefault:
     def test_default_matrix_loads(self):
         """The repo-root matrix.yaml must parse and contain the live entries.
 
-        Currently: v10 across all 6 SDKs, plus v03 overlays for python/go/ts.
-        dotnet, java, and rust have no v03 baseline. If new SDKs or lines
-        land, this list needs updating — that's the point.
+        Currently: v10 across all 6 SDKs, v03 overlays for python/go/ts,
+        and the Rust v11 development line.
         """
         m = Matrix.from_default()
         expected = [
@@ -246,7 +245,7 @@ class TestFromDefault:
             ('go', 'v03'), ('go', 'v10'),
             ('java', 'v10'),
             ('python', 'v03'), ('python', 'v10'),
-            ('rust', 'v10'),
+            ('rust', 'v10'), ('rust', 'v11'),
             ('ts', 'v03'), ('ts', 'v10'),
         ]
         assert m.keys() == expected
@@ -387,6 +386,7 @@ class TestProtocolVersions:
             'python_v03': ('0.3',),
             'python_v10': ('1.0', '0.3'),
             'rust_v10': ('1.0',),
+            'rust_v11': ('1.1', '1.0'),
             'ts_v03': ('0.3',),
             'ts_v10': ('1.0', '0.3'),
         }

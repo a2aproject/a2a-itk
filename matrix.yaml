@@ -46,5 +46,9 @@ sdks:
     v10: {repo: a2aproject/a2a-java, ref: main}
   rust:
     v10: {repo: a2aproject/a2a-rs, ref: main, protocol_versions: ["1.0"]}
+    v11:
+      repo: a2aproject/a2a-rs
+      ref: 8489b87af4b11ae66e1506cb718aadf489ff0872
+      protocol_versions: ["1.1", "1.0"]
   dotnet:
     v10: {repo: a2aproject/a2a-dotnet, ref: main}
