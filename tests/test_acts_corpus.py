@@ -71,15 +71,15 @@ class TestCorpusLoads:
         assert corpus.errors == []
 
     def test_expected_test_count(self, corpus):
-        """The 113 tests for A2A 1.0, one more that holds only at 1.0, and 97
+        """The 113 tests for A2A 1.0, one more that holds only at 1.0, and 100
         that start at A2A 1.1. A change here means the corpus moved; update the
         pin in PROVENANCE.md deliberately."""
-        assert len(corpus) == 211
+        assert len(corpus) == 214
 
     def test_every_included_file_is_read(self, corpus):
-        """20 suite files plus the manifest itself. Six of the suite files
+        """21 suite files plus the manifest itself. Seven of the suite files
         hold tests for A2A 1.1 only."""
-        assert len(corpus.sources) == 21
+        assert len(corpus.sources) == 22
         assert corpus.sources[0].name == 'suite.acts.yaml'
 
     def test_manifest_includes_every_suite_file_on_disk(self, corpus):
@@ -91,8 +91,8 @@ class TestCorpusLoads:
     def test_suite_ids(self, corpus):
         assert corpus.suite_ids() == [
             'discovery', 'core-operations', 'history', 'multi-turn',
-            'streaming', 'live-message', 'polling', 'generation', 'timeline',
-            'timestamps', 'task-view', 'user-artifacts', 'error-handling',
+            'streaming', 'live-message', 'polling', 'generation', 'idempotency',
+            'timeline', 'timestamps', 'task-view', 'user-artifacts', 'error-handling',
             'auth-security', 'version-negotiation', 'wire-format', 'data-types',
             'push-notifications', 'jsonrpc-transport', 'rest-transport',
             'grpc-transport', 'client-parsing',
@@ -101,7 +101,7 @@ class TestCorpusLoads:
     def test_level_breakdown(self, corpus):
         """Feeds the report's `by_level` summary (spec §13.2)."""
         assert {lv.value: len(corpus.by_level(lv)) for lv in Level} == {
-            'must': 120, 'should': 71, 'may': 20,
+            'must': 120, 'should': 74, 'may': 20,
         }
 
     def test_variables_come_from_the_manifest_and_suites(self, corpus):
@@ -162,7 +162,7 @@ class TestWhatARunAtEachVersionTakes:
 
     def test_every_test_added_for_1_1_says_so(self, corpus):
         assert {e.test.min_spec_version for e in corpus} == {None, '1.1'}
-        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 97
+        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 100
 
     def test_two_tests_end_at_1_0(self, corpus, at_1_1):
         """Over REST, POST is the subscribe verb only in A2A 1.0, and only 1.0
@@ -170,7 +170,7 @@ class TestWhatARunAtEachVersionTakes:
         assert [
             (e.id, e.test.max_spec_version) for e in corpus if e.test.max_spec_version
         ] == [('CORE-LIST-004', '1.0'), ('REST-SUB-POST-001', '1.0')]
-        assert len(at_1_1) == 209
+        assert len(at_1_1) == 212
         assert {'CORE-LIST-004', 'REST-SUB-POST-001'}.isdisjoint(e.id for e in at_1_1)
 
     def test_levels(self, at_1_0, at_1_1):
@@ -178,7 +178,7 @@ class TestWhatARunAtEachVersionTakes:
             'must': 66, 'should': 35, 'may': 13,
         }
         assert {lv.value: len(at_1_1.by_level(lv)) for lv in Level} == {
-            'must': 119, 'should': 70, 'may': 20,
+            'must': 119, 'should': 73, 'may': 20,
         }
 
     def test_what_each_binding_is_scored_on(self, at_1_0, at_1_1):
@@ -187,7 +187,7 @@ class TestWhatARunAtEachVersionTakes:
         ] == [102, 89, 95]
         assert [
             len(_in_scope(at_1_1, binding).tests) for binding in TransportBinding
-        ] == [186, 180, 177]
+        ] == [189, 183, 180]
 
     def test_a_suite_with_no_test_for_the_version_is_not_listed(self, at_1_0, at_1_1):
         assert at_1_0.suite_ids() == [
@@ -197,7 +197,7 @@ class TestWhatARunAtEachVersionTakes:
             'push-notifications', 'jsonrpc-transport', 'rest-transport',
             'grpc-transport', 'client-parsing',
         ]
-        assert len(at_1_1.suite_ids()) == 22
+        assert len(at_1_1.suite_ids()) == 23
 
     def test_a_run_at_1_0_needs_no_behavior_added_for_1_1(self, at_1_0):
         """The set an agent that implements A2A 1.0 already has."""
@@ -261,7 +261,7 @@ class TestCorpusShape:
             for step in entry.test.steps:
                 counts[step.kind()] += 1
         assert counts == {
-            StepKind.OPERATION: 339,
+            StepKind.OPERATION: 348,
             StepKind.RAW: 27,
             StepKind.CLIENT: 15,
             StepKind.WEBHOOK: 8,
@@ -275,9 +275,9 @@ class TestCorpusShape:
         runnable against all three bindings."""
         restricted = [e for e in corpus if e.test.transport]
         assert len(restricted) == 44
-        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 187
-        assert len(corpus.for_transport(TransportBinding.GRPC)) == 181
-        assert len(corpus.for_transport(TransportBinding.REST)) == 179
+        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 190
+        assert len(corpus.for_transport(TransportBinding.GRPC)) == 184
+        assert len(corpus.for_transport(TransportBinding.REST)) == 182
 
     def test_the_bindings_between_them_cover_the_whole_corpus(self, corpus):
         """The three sets overlap, but nothing falls through the gaps: every
@@ -398,10 +398,10 @@ class TestBehaviorContract:
         that does needs the SUT to recognise the `tck-*` prefix and play along.
 
         Note the corpus also writes `requires_behaviors: []` explicitly on
-        some tests, so "declares the key" (170) is not "needs a behavior" (159).
+        some tests, so "declares the key" (173) is not "needs a behavior" (162).
         """
-        assert len([e for e in corpus if e.test.behaviors()]) == 159
-        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 170
+        assert len([e for e in corpus if e.test.behaviors()]) == 162
+        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 173
 
 
 class TestCorpusNeedsNoRewriting:
@@ -637,13 +637,15 @@ class TestKnownDivergencesStillPresent:
     """
 
     def test_error_assertions_that_do_not_name_an_error_type(self, corpus):
-        """Three tests assert only that *some* error came back.
+        """Four tests assert only that *some* error came back.
 
         Deliberate in each: the spec mandates a failure without mandating
         which error, and each still produces a genuine contrast because the
         same operation succeeds earlier in the test. The third is from A2A
         1.1: artifact updates sent without a message, where they would create
-        a task.
+        a task. The fourth, `CORE-IDEM-003`, reuses a messageId with changed
+        content; it names no error until `DuplicateMessageError` is in the
+        A2A error tables.
 
         Two have left this list. `SEC-AUTH-003` first — A2A requires an
         inaccessible task to be reported *not found*, so naming the error is
@@ -658,6 +660,7 @@ class TestKnownDivergencesStillPresent:
             if step.expect_error is not None and step.expect_error.error_type is None
         ]
         assert sorted(unconstrained) == [
+            ('CORE-IDEM-003', 'changed'),
             ('CORE-MULTI-003', 'mismatch'),
             ('CORE-MULTI-006', 'turn2'),
             ('CORE-USERART-005', 'no-message'),

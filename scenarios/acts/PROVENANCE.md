@@ -3,8 +3,8 @@
 The `*.acts.yaml` files in this directory are a **byte-identical mirror** of
 `tests/acts/*.acts.yaml` in the A2A repository:
 
-    a2aproject/A2A @ 4536c67cfe21252800accbcca64ad062821395da
-    branch: conformance-spec-1.1
+    a2aproject/A2A @ bb2609c85adf9094db9eada50e0523c48aaef7a5
+    branch: acts/1987-messageid-repeat (on conformance-spec-1.1 @ 4536c67)
 
 - [#2468](https://github.com/a2aproject/A2A/pull/2468) — the commit above, which
   adds the tests for A2A 1.1 and the version range a test may declare. Its
@@ -18,7 +18,12 @@ The `*.acts.yaml` files in this directory are a **byte-identical mirror** of
 None of the three is merged, so the specification and the tests can still
 change under review.
 
-Twenty-one files, 211 tests, loaded strictly with no errors and no rewriting.
+Twenty-two files, 214 tests, loaded strictly with no errors and no rewriting.
+
+The pin adds `idempotency.acts.yaml` (`CORE-IDEM-001` to `-003`, tentative,
+from A2A 1.1) on top of `4536c67`, for
+[#1987](https://github.com/a2aproject/A2A/issues/1987). A run at 1.0 is
+unchanged; a run at 1.1 takes 212.
 
 One corpus serves A2A 1.0 and A2A 1.1. A run at 1.0 takes 114 tests: the same
 test ids as the last pin that had only tests for 1.0, plus `CORE-LIST-004`, a
@@ -47,7 +52,7 @@ arrive here as a copy.
 4. Verify against the commit, from the repo root:
 
    ```bash
-   SHA=4536c67cfe21252800accbcca64ad062821395da
+   SHA=bb2609c85adf9094db9eada50e0523c48aaef7a5
    for f in scenarios/acts/*.acts.yaml; do
      git -C ../A2A show "$SHA:tests/acts/$(basename "$f")" \
        | cmp -s - "$f" || echo "DRIFT: $f"
