@@ -943,8 +943,16 @@ class MockAgent:
         self, request: pb.SendMessageRequest, version: tuple[int, int]
     ) -> pb.SendMessageResponse:
         message = request.message
-        content = pb.Message(
-            task_id=message.task_id, context_id=message.context_id, parts=message.parts
+        # Every execution-affecting input is compared; metadata is not.
+        content = pb.SendMessageRequest(
+            message=pb.Message(
+                task_id=message.task_id,
+                context_id=message.context_id,
+                parts=message.parts,
+                reference_task_ids=message.reference_task_ids,
+                extensions=message.extensions,
+            ),
+            artifact_updates=request.artifact_updates,
         ).SerializeToString(deterministic=True)
         seen = self._sent.get(message.message_id) if message.message_id else None
         if seen is not None:
