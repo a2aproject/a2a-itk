@@ -898,7 +898,7 @@ class TestCorpus:
             for assertion in named:
                 evaluate_named(assertion, {})
                 seen += 1
-        assert seen == 36
+        assert seen == 37
 
 
 def _is_a_variable(argument):

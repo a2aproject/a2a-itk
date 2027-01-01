@@ -213,6 +213,7 @@ UNSUPPORTED_OPERATION = ErrorKind(-32004, 'UNSUPPORTED_OPERATION')
 CONTENT_TYPE_NOT_SUPPORTED = ErrorKind(-32005, 'CONTENT_TYPE_NOT_SUPPORTED')
 VERSION_NOT_SUPPORTED = ErrorKind(-32009, 'VERSION_NOT_SUPPORTED')
 TASK_GENERATION_MISMATCH = ErrorKind(-32010, 'TASK_GENERATION_MISMATCH')
+DUPLICATE_MESSAGE = ErrorKind(-32011, 'MESSAGE_ID_REUSED')
 PARSE_ERROR = ErrorKind(-32700)
 INVALID_REQUEST = ErrorKind(-32600)
 METHOD_NOT_FOUND = ErrorKind(-32601)
@@ -637,6 +638,8 @@ class MockAgent:
         self._client = client
 
         self._tasks: dict[str, _Record] = {}
+        #: SendMessage outcomes by messageId: (content, task id or Message).
+        self._sent: dict[str, tuple[bytes, str | pb.Message]] = {}
         self._sequence = 0
         self._last_time: int | None = None
         self._outbox: asyncio.Queue[tuple[str, dict[str, str], dict[str, Any]]] | None = None
@@ -939,11 +942,34 @@ class MockAgent:
     async def send_message(
         self, request: pb.SendMessageRequest, version: tuple[int, int]
     ) -> pb.SendMessageResponse:
-        accepted = self._accept(request, version)
-        if isinstance(accepted, pb.Message):
-            return pb.SendMessageResponse(message=accepted)
-
-        self._hand_over(accepted, request)
+        message = request.message
+        # Every execution-affecting input is compared; metadata is not.
+        content = pb.SendMessageRequest(
+            message=pb.Message(
+                task_id=message.task_id,
+                context_id=message.context_id,
+                parts=message.parts,
+                reference_task_ids=message.reference_task_ids,
+                extensions=message.extensions,
+            ),
+            artifact_updates=request.artifact_updates,
+        ).SerializeToString(deterministic=True)
+        seen = self._sent.get(message.message_id) if message.message_id else None
+        if seen is not None:
+            # A repeated messageId replays the first outcome; it never runs again.
+            if seen[0] != content:
+                raise AgentError(DUPLICATE_MESSAGE, 'messageId reused with different content')
+            if isinstance(seen[1], pb.Message):
+                return pb.SendMessageResponse(message=seen[1])
+            accepted = self._tasks[seen[1]]
+        else:
+            accepted = self._accept(request, version)
+            outcome = accepted if isinstance(accepted, pb.Message) else accepted.task.id
+            if message.message_id:
+                self._sent[message.message_id] = (content, outcome)
+            if isinstance(accepted, pb.Message):
+                return pb.SendMessageResponse(message=accepted)
+            self._hand_over(accepted, request)
         if not request.configuration.return_immediately:
             await self._until(accepted, lambda: self._at_rest(accepted))
         return pb.SendMessageResponse(
