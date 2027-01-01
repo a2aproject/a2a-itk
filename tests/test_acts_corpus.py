@@ -74,7 +74,7 @@ class TestCorpusLoads:
         """The 113 tests for A2A 1.0, one more that holds only at 1.0, and 100
         that start at A2A 1.1. A change here means the corpus moved; update the
         pin in PROVENANCE.md deliberately."""
-        assert len(corpus) == 215
+        assert len(corpus) == 216
 
     def test_every_included_file_is_read(self, corpus):
         """21 suite files plus the manifest itself. Seven of the suite files
@@ -101,7 +101,7 @@ class TestCorpusLoads:
     def test_level_breakdown(self, corpus):
         """Feeds the report's `by_level` summary (spec §13.2)."""
         assert {lv.value: len(corpus.by_level(lv)) for lv in Level} == {
-            'must': 120, 'should': 75, 'may': 20,
+            'must': 120, 'should': 76, 'may': 20,
         }
 
     def test_variables_come_from_the_manifest_and_suites(self, corpus):
@@ -162,7 +162,7 @@ class TestWhatARunAtEachVersionTakes:
 
     def test_every_test_added_for_1_1_says_so(self, corpus):
         assert {e.test.min_spec_version for e in corpus} == {None, '1.1'}
-        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 101
+        assert len([e for e in corpus if e.test.min_spec_version == '1.1']) == 102
 
     def test_two_tests_end_at_1_0(self, corpus, at_1_1):
         """Over REST, POST is the subscribe verb only in A2A 1.0, and only 1.0
@@ -170,7 +170,7 @@ class TestWhatARunAtEachVersionTakes:
         assert [
             (e.id, e.test.max_spec_version) for e in corpus if e.test.max_spec_version
         ] == [('CORE-LIST-004', '1.0'), ('REST-SUB-POST-001', '1.0')]
-        assert len(at_1_1) == 213
+        assert len(at_1_1) == 214
         assert {'CORE-LIST-004', 'REST-SUB-POST-001'}.isdisjoint(e.id for e in at_1_1)
 
     def test_levels(self, at_1_0, at_1_1):
@@ -178,7 +178,7 @@ class TestWhatARunAtEachVersionTakes:
             'must': 66, 'should': 35, 'may': 13,
         }
         assert {lv.value: len(at_1_1.by_level(lv)) for lv in Level} == {
-            'must': 119, 'should': 74, 'may': 20,
+            'must': 119, 'should': 75, 'may': 20,
         }
 
     def test_what_each_binding_is_scored_on(self, at_1_0, at_1_1):
@@ -187,7 +187,7 @@ class TestWhatARunAtEachVersionTakes:
         ] == [102, 89, 95]
         assert [
             len(_in_scope(at_1_1, binding).tests) for binding in TransportBinding
-        ] == [190, 184, 181]
+        ] == [191, 185, 182]
 
     def test_a_suite_with_no_test_for_the_version_is_not_listed(self, at_1_0, at_1_1):
         assert at_1_0.suite_ids() == [
@@ -261,7 +261,7 @@ class TestCorpusShape:
             for step in entry.test.steps:
                 counts[step.kind()] += 1
         assert counts == {
-            StepKind.OPERATION: 353,
+            StepKind.OPERATION: 360,
             StepKind.RAW: 27,
             StepKind.CLIENT: 15,
             StepKind.WEBHOOK: 8,
@@ -275,9 +275,9 @@ class TestCorpusShape:
         runnable against all three bindings."""
         restricted = [e for e in corpus if e.test.transport]
         assert len(restricted) == 44
-        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 191
-        assert len(corpus.for_transport(TransportBinding.GRPC)) == 185
-        assert len(corpus.for_transport(TransportBinding.REST)) == 183
+        assert len(corpus.for_transport(TransportBinding.JSONRPC)) == 192
+        assert len(corpus.for_transport(TransportBinding.GRPC)) == 186
+        assert len(corpus.for_transport(TransportBinding.REST)) == 184
 
     def test_the_bindings_between_them_cover_the_whole_corpus(self, corpus):
         """The three sets overlap, but nothing falls through the gaps: every
@@ -400,8 +400,8 @@ class TestBehaviorContract:
         Note the corpus also writes `requires_behaviors: []` explicitly on
         some tests, so "declares the key" (173) is not "needs a behavior" (162).
         """
-        assert len([e for e in corpus if e.test.behaviors()]) == 163
-        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 174
+        assert len([e for e in corpus if e.test.behaviors()]) == 164
+        assert len([e for e in corpus if e.test.requires_behaviors is not None]) == 175
 
 
 class TestCorpusNeedsNoRewriting:

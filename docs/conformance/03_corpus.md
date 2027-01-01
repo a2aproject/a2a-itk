@@ -18,7 +18,7 @@ Changes go **upstream first**. A test that is wrong, missing or ambiguous is fix
 
 ## What is in it
 
-Twenty-two files: a manifest and twenty-one suite files, 215 tests in all. One corpus serves A2A 1.0 and A2A 1.1; see [One corpus, two versions](#one-corpus-two-versions). The two test counts in the table are the tests that apply from A2A 1.0 and the tests that start at A2A 1.1.
+Twenty-two files: a manifest and twenty-one suite files, 216 tests in all. One corpus serves A2A 1.0 and A2A 1.1; see [One corpus, two versions](#one-corpus-two-versions). The two test counts in the table are the tests that apply from A2A 1.0 and the tests that start at A2A 1.1.
 
 | File | Test ids | 1.0 | From 1.1 | What it covers |
 | --- | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ Twenty-two files: a manifest and twenty-one suite files, 215 tests in all. One c
 | `live-message.acts.yaml` | `STREAM-LIVE` | - | 19 | `SendLiveMessage`, the two-way exchange: opening it with a message, an artifact or a subscription, later requests and their acknowledgment, rejected requests that change nothing, not even the generation, and reach only their caller. Nine of the 19 are for gRPC only |
 | `polling.acts.yaml` | `CORE-EXEC` | 2 | - | Polling a long-running task to completion |
 | `generation.acts.yaml` | `CORE-GEN`, `STREAM-GEN`, `CORE-POLL`, `CORE-MATCH` | - | 16 | The task generation counter on tasks, artifacts and stream events; a `GetTask` held until the task changes; a send guarded by a generation |
-| `idempotency.acts.yaml` | `CORE-IDEM` | - | 4 | A Send Message repeated with the same `messageId`: after the first completed, while it is still working, with changed content, and with changed artifact updates. Tentative, pending [#1987](https://github.com/a2aproject/A2A/issues/1987) |
+| `idempotency.acts.yaml` | `CORE-IDEM` | - | 5 | A Send Message repeated with the same `messageId`: after the first completed, while it is still working, with changed content, with changed artifact updates, and with a stale `ifGenerationMatch` on the retry. Tentative, pending [#1987](https://github.com/a2aproject/A2A/issues/1987) |
 | `timeline.acts.yaml` | `CORE-TIME` | - | 3 | The task timeline |
 | `timestamps.acts.yaml` | `CORE-TS`, `STREAM-TS` | - | 9 | The times on tasks, timeline entries, artifacts and events |
 | `task-view.acts.yaml` | `CORE-VIEW` | - | 7 | A task returned in full or as a summary, by `GetTask`, `SendMessage` and `ListTasks` |
@@ -53,9 +53,9 @@ A test may declare `min_spec_version` and `max_spec_version`. A run targets one 
 
 | | Run at 1.0 | Run at 1.1 |
 | --- | --- | --- |
-| Tests | 114 | 213 |
-| By level | 66 `must`, 35 `should`, 13 `may` | 119 `must`, 73 `should`, 20 `may` |
-| On JSON-RPC, gRPC, REST | 102, 89, 95 | 189, 183, 180 |
+| Tests | 114 | 214 |
+| By level | 66 `must`, 35 `should`, 13 `may` | 119 `must`, 75 `should`, 20 `may` |
+| On JSON-RPC, gRPC, REST | 102, 89, 95 | 191, 185, 182 |
 
 A run at 1.0 takes the test ids it took before the tests for 1.1 were added, plus `CORE-LIST-004`: a requirement of A2A 1.0 that had no test, and that A2A 1.1 changed. An SDK that implements only 1.0 keeps every other result unchanged.
 
